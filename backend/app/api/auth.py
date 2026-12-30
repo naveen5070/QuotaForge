@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -15,7 +15,7 @@ from app.database.session import get_db
 from app.models import ParticipantProfile, Program, User, UserSession
 from app.security.deps import AuthContext, SESSION_COOKIE_NAME, get_auth_context, require_csrf
 from app.security.passwords import verify_password
-from app.security.tokens import generate_session_tokens
+from app.security.tokens import generate_session_tokens, hash_session_token
 from app.services.audit import record_audit_event
 
 router = APIRouter(prefix="/api/auth", tags=["Authentication"])
@@ -189,3 +189,36 @@ def me(
     db: Session = Depends(get_db),
 ) -> dict:
     return _build_user_payload(db, user=auth.user, csrf_token=auth.session.csrf_token)
+
+
+@router.get("/session")
+def get_session_status(
+    db: Session = Depends(get_db),
+    qf_session: str | None = Cookie(default=None, alias=SESSION_COOKIE_NAME),
+) -> dict:
+    """Non-throwing session status endpoint for browser bootstrap without 401 console noise."""
+    settings = get_settings()
+    if qf_session:
+        from app.core.time import ensure_utc
+
+        token_hash = hash_session_token(qf_session)
+        session = db.scalar(select(UserSession).where(UserSession.token_hash == token_hash))
+        now = utcnow()
+        if (
+            session is not None
+            and session.revoked_at is None
+            and (ensure_utc(session.expires_at) or now) > now
+        ):
+            user = db.get(User, session.user_id)
+            if user is not None and user.is_active:
+                payload = _build_user_payload(db, user=user, csrf_token=session.csrf_token)
+                payload["authenticated"] = True
+                return payload
+
+    return {
+        "authenticated": False,
+        "user": None,
+        "csrf_token": "",
+        "operating_mode": settings.operating_mode,
+        "is_demo_mode": settings.is_demo_mode,
+    }

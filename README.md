@@ -37,6 +37,26 @@ QuotaForge defaults to **Demo Mode**, which uses a deterministic simulated LLM p
 
 ---
 
+## Application Screenshots (Captured in Demo Mode)
+
+| Landing Page | Admin Overview |
+| --- | --- |
+| ![Landing Page](docs/screenshots/landing.png) | ![Admin Dashboard](docs/screenshots/admin-dashboard.png) |
+
+| Participant Dashboard | Interactive API Playground |
+| --- | --- |
+| ![Participant Dashboard](docs/screenshots/participant-dashboard.png) | ![API Playground](docs/screenshots/api-playground.png) |
+
+| Program Management | API Key Management |
+| --- | --- |
+| ![Program Management](docs/screenshots/program-management.png) | ![API Key Management](docs/screenshots/api-key-management.png) |
+
+| Request Logs | Budget Simulator | Mobile Interface |
+| --- | --- | --- |
+| ![Request Logs](docs/screenshots/request-logs.png) | ![Budget Simulator](docs/screenshots/budget-simulator.png) | ![Mobile Interface](docs/screenshots/mobile-interface.png) |
+
+---
+
 ## Architecture
 
 ```mermaid

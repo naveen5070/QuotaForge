@@ -17,9 +17,9 @@ export function AuthProvider({ children }) {
 
   const refreshMe = async () => {
     try {
-      const data = await apiFetch("/api/auth/me");
-      setUser(data.user);
-      setCsrfToken(data.csrf_token);
+      const data = await apiFetch("/api/auth/session");
+      setUser(data.authenticated ? data.user : null);
+      setCsrfToken(data.csrf_token || "");
       setOperatingMode(data.operating_mode);
       setIsDemoMode(data.is_demo_mode);
     } catch {

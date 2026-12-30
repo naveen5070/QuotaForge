@@ -6,14 +6,21 @@ import App from "../src/App";
 describe("QuotaForge Frontend", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    window.history.pushState({}, "", "/");
   });
 
   it("renders landing page with headline and demo evaluation buttons", async () => {
     global.fetch = vi.fn().mockResolvedValue({
-      ok: false,
-      status: 401,
+      ok: true,
+      status: 200,
       headers: new Headers({ "content-type": "application/json" }),
-      json: async () => ({ detail: "unauthenticated" }),
+      json: async () => ({
+        authenticated: false,
+        user: null,
+        csrf_token: "",
+        operating_mode: "demo",
+        is_demo_mode: true,
+      }),
     });
 
     render(<App />);
@@ -26,12 +33,17 @@ describe("QuotaForge Frontend", () => {
 
   it("navigates to admin dashboard on demo login and renders KPIs", async () => {
     global.fetch = vi.fn(async (url) => {
-      if (String(url).includes("/api/auth/me")) {
+      if (String(url).includes("/api/auth/session")) {
         return {
-          ok: false,
-          status: 401,
+          ok: true,
+          status: 200,
           headers: new Headers({ "content-type": "application/json" }),
-          json: async () => ({}),
+          json: async () => ({
+            authenticated: false,
+            user: null,
+            operating_mode: "demo",
+            is_demo_mode: true,
+          }),
         };
       }
       if (String(url).includes("/api/auth/demo-login")) {
@@ -101,6 +113,74 @@ describe("QuotaForge Frontend", () => {
     await waitFor(() => {
       expect(screen.getByText(/Organization Overview/i)).toBeInTheDocument();
       expect(screen.getByText(/46 \/ 50/)).toBeInTheDocument();
+    });
+  });
+
+  it("renders participant dashboard and budget warning banner on demo login", async () => {
+    global.fetch = vi.fn(async (url) => {
+      if (String(url).includes("/api/auth/session")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          json: async () => ({
+            authenticated: false,
+            user: null,
+            operating_mode: "demo",
+            is_demo_mode: true,
+          }),
+        };
+      }
+      if (String(url).includes("/api/auth/demo-login")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          json: async () => ({
+            user: { id: 2, name: "Maya Patel", email: "maya.patel@demo.quotaforge.local", role: "participant" },
+            csrf_token: "csrf-p",
+            operating_mode: "demo",
+            is_demo_mode: true,
+          }),
+        };
+      }
+      if (String(url).includes("/api/participant/overview")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          json: async () => ({
+            participant: { id: 1, name: "Maya Patel", seconds_remaining: 864000 },
+            program: { id: 1, name: "AI Developer Talent Hunt", status: "active", rpm_limit: 40 },
+            budget: {
+              allocated_usd: "15.000000",
+              consumed_usd: "12.500000",
+              reserved_usd: "0.000000",
+              available_usd: "2.500000",
+              warning: { level: "80", percent: 83, message: "High budget usage (>=80% used)." },
+            },
+            stats: { total_requests: 12, total_input_tokens: 4000, total_output_tokens: 1500, active_keys: 1 },
+            allowed_models: [{ model_id: "demo-chat", display_name: "Demo Chat", is_simulated: true }],
+            usage_over_time: [],
+            recent_requests: [],
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ "content-type": "application/json" }),
+        json: async () => ({ items: [] }),
+      };
+    });
+
+    render(<App />);
+    const btn = await screen.findByRole("button", { name: /Explore Participant Demo/i });
+    fireEvent.click(btn);
+
+    await waitFor(() => {
+      expect(screen.getByText(/Welcome, Maya Patel/i)).toBeInTheDocument();
+      expect(screen.getByText(/Budget Threshold Notice \(83% used\)/i)).toBeInTheDocument();
     });
   });
 });
