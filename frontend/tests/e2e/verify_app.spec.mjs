@@ -54,9 +54,12 @@ test("Full QuotaForge E2E verification, navigation, screenshots, and key lifecyc
   expect(generatedKey).toMatch(/^qf_demo_/);
   await page.getByRole("button", { name: "Done" }).click();
 
-  // 4. Participant Playground -> Execute Request
+  // 4. Participant Playground -> Execute Request (QF-P2-14: key is not stored in sessionStorage)
   await page.getByRole("link", { name: "Playground" }).click();
   await page.waitForURL("**/participant/playground");
+  await page
+    .getByPlaceholder("Paste your qf_demo_... or qf_live_... key (generate one in API Keys tab)")
+    .fill(generatedKey);
   await page.getByRole("button", { name: "Execute Request" }).click();
   await expect(page.getByText("[SIMULATED DEMO RESPONSE]").first()).toBeVisible({ timeout: 15000 });
   await page.screenshot({
@@ -174,12 +177,13 @@ test("Full QuotaForge E2E verification, navigation, screenshots, and key lifecyc
     fullPage: false,
   });
 
-  // 16. Revoke key and confirm rejection
+  // 16. Revoke key (with confirmation dialog) and confirm rejection
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto("/admin/api-keys");
   const targetRow = page.locator("tr", { hasText: "My Hackathon Key" }).first();
   await targetRow.getByRole("button", { name: "Revoke" }).click();
-  await page.waitForTimeout(300);
+  await page.getByRole("dialog").getByRole("button", { name: "Revoke Key" }).click();
+  await page.waitForTimeout(400);
 
   const rejectedResp = await request.post("http://127.0.0.1:8000/v1/chat/completions", {
     headers: { Authorization: `Bearer ${generatedKey}` },

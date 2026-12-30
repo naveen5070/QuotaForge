@@ -124,6 +124,9 @@ test("Fresh-user multi-org onboarding, invitations, gateway accounting, password
 
   await pagePart.getByRole("link", { name: "Playground" }).click();
   await pagePart.waitForURL("**/participant/playground");
+  await pagePart
+    .getByPlaceholder("Paste your qf_demo_... or qf_live_... key (generate one in API Keys tab)")
+    .fill(rawKey);
   await pagePart.getByRole("button", { name: "Execute Request" }).click();
   await expect(pagePart.getByText("[SIMULATED DEMO RESPONSE]").first()).toBeVisible({
     timeout: 15000,
@@ -146,10 +149,11 @@ test("Fresh-user multi-org onboarding, invitations, gateway accounting, password
   await pageAdmin.waitForURL("**/admin/requests");
   await expect(pageAdmin.getByText(reqId)).toBeVisible({ timeout: 10000 });
 
-  // Revoke key from participant workspace & verify 401
+  // Revoke key from participant workspace (confirm dialog) & verify 401
   await pagePart.getByRole("link", { name: "API Keys" }).click();
   await pagePart.waitForURL("**/participant/api-keys");
   await pagePart.getByRole("button", { name: "Revoke" }).first().click();
+  await pagePart.getByRole("dialog").getByRole("button", { name: "Revoke Key" }).click();
   await expect(pagePart.getByText("revoked").first()).toBeVisible();
 
   const revokedResp = await request.post("http://127.0.0.1:8000/v1/chat/completions", {

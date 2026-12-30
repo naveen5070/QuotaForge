@@ -101,6 +101,7 @@ jobs:
           APP_ENV: demo
           DATABASE_URL: sqlite:///./ci_e2e.db
           ENABLE_DEV_EMAIL_INBOX: "true"
+          DEV_INBOX_ALLOW_UNAUTH: "true"
         run: |
           python -m uvicorn app.main:app --app-dir ../backend --host 127.0.0.1 --port 8000 &
           npm run dev &
