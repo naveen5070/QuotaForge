@@ -10,9 +10,16 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
-from app.core.time import utcnow
+from app.core.time import ensure_utc, utcnow
 from app.database.session import get_db
-from app.models import ParticipantProfile, Program, User, UserSession
+from app.models import (
+    Organization,
+    OrganizationMembership,
+    ParticipantProfile,
+    Program,
+    User,
+    UserSession,
+)
 from app.security.deps import AuthContext, SESSION_COOKIE_NAME, get_auth_context, require_csrf
 from app.security.passwords import verify_password
 from app.security.tokens import generate_session_tokens, hash_session_token
@@ -30,7 +37,68 @@ class DemoLoginRequest(BaseModel):
     role: str
 
 
-def _create_session_response(
+def build_user_payload(db: Session, *, user: User, csrf_token: str) -> dict:
+    settings = get_settings()
+    membership = db.scalar(
+        select(OrganizationMembership)
+        .where(
+            OrganizationMembership.user_id == user.id,
+            OrganizationMembership.is_active == True,  # noqa: E712
+        )
+        .order_by(OrganizationMembership.id.asc())
+    )
+    org = db.get(Organization, membership.organization_id) if membership else None
+
+    participant_info = None
+    if user.role == "participant":
+        prof = db.scalar(select(ParticipantProfile).where(ParticipantProfile.user_id == user.id))
+        if prof:
+            prog = db.get(Program, prof.program_id)
+            if org is None:
+                org = db.get(Organization, prof.organization_id)
+            participant_info = {
+                "participant_id": prof.id,
+                "program_id": prof.program_id,
+                "program_name": prog.name if prog else "",
+                "status": prof.status,
+            }
+
+    org_info = None
+    if org is not None:
+        org_info = {
+            "id": org.id,
+            "name": org.name,
+            "slug": org.slug,
+            "is_demo": org.is_demo,
+            "operating_mode": org.operating_mode,
+            "intended_use": org.intended_use,
+            "expected_participants": org.expected_participants,
+            "timezone": org.timezone,
+            "onboarding_step": org.onboarding_step,
+            "onboarding_completed": org.onboarding_completed_at is not None,
+            "membership_role": membership.role if membership else user.role,
+        }
+
+    return {
+        "user": {
+            "id": user.id,
+            "email": user.email,
+            "name": user.name,
+            "role": user.role,
+            "email_verified": user.email_verified,
+            "notification_prefs": user.notification_prefs_json,
+            "participant": participant_info,
+            "organization": org_info,
+        },
+        "csrf_token": csrf_token,
+        "operating_mode": settings.operating_mode,
+        "is_demo_mode": settings.is_demo_mode,
+        "allow_self_registration": settings.allow_self_registration,
+        "dev_inbox_enabled": settings.dev_inbox_allowed,
+    }
+
+
+def create_session_response(
     db: Session,
     *,
     user: User,
@@ -41,6 +109,14 @@ def _create_session_response(
     settings = get_settings()
     raw_token, token_hash, csrf_token = generate_session_tokens()
     expires_at = utcnow() + timedelta(hours=settings.session_ttl_hours)
+
+    membership = db.scalar(
+        select(OrganizationMembership).where(
+            OrganizationMembership.user_id == user.id,
+            OrganizationMembership.is_active == True,  # noqa: E712
+        )
+    )
+    org_id = membership.organization_id if membership else None
 
     session = UserSession(
         user_id=user.id,
@@ -53,6 +129,7 @@ def _create_session_response(
     db.add(session)
     record_audit_event(
         db,
+        organization_id=org_id,
         actor_user_id=user.id,
         actor_role=user.role,
         action="auth.login",
@@ -73,35 +150,7 @@ def _create_session_response(
         path="/",
     )
 
-    return _build_user_payload(db, user=user, csrf_token=csrf_token)
-
-
-def _build_user_payload(db: Session, *, user: User, csrf_token: str) -> dict:
-    settings = get_settings()
-    participant_info = None
-    if user.role == "participant":
-        prof = db.scalar(select(ParticipantProfile).where(ParticipantProfile.user_id == user.id))
-        if prof:
-            prog = db.get(Program, prof.program_id)
-            participant_info = {
-                "participant_id": prof.id,
-                "program_id": prof.program_id,
-                "program_name": prog.name if prog else "",
-                "status": prof.status,
-            }
-
-    return {
-        "user": {
-            "id": user.id,
-            "email": user.email,
-            "name": user.name,
-            "role": user.role,
-            "participant": participant_info,
-        },
-        "csrf_token": csrf_token,
-        "operating_mode": settings.operating_mode,
-        "is_demo_mode": settings.is_demo_mode,
-    }
+    return build_user_payload(db, user=user, csrf_token=csrf_token)
 
 
 @router.post("/login")
@@ -122,7 +171,7 @@ def login(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={"code": "account_disabled", "message": "This account has been disabled."},
         )
-    return _create_session_response(
+    return create_session_response(
         db, user=user, request=request, response=response, login_method="password"
     )
 
@@ -134,7 +183,7 @@ def demo_login(
     response: Response,
     db: Session = Depends(get_db),
 ) -> dict:
-    """One-click role switcher available exclusively in DEMO mode."""
+    """One-click role switcher available exclusively for Demo Organization accounts in DEMO mode."""
     settings = get_settings()
     if not settings.is_demo_mode:
         raise HTTPException(
@@ -142,11 +191,32 @@ def demo_login(
             detail={"code": "demo_disabled", "message": "Demo login is disabled in live mode."},
         )
 
+    demo_org = db.scalar(select(Organization).where(Organization.is_demo == True).limit(1))  # noqa: E712
+    if demo_org is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "demo_org_missing", "message": "Demo organization not seeded yet."},
+        )
+
     role = payload.role.lower().strip()
     if role == "admin":
-        user = db.scalar(select(User).where(User.email == "admin@quotaforge.local"))
+        user = db.scalar(
+            select(User)
+            .join(OrganizationMembership, OrganizationMembership.user_id == User.id)
+            .where(
+                OrganizationMembership.organization_id == demo_org.id,
+                User.email == "admin@quotaforge.local",
+            )
+        )
     elif role == "participant":
-        user = db.scalar(select(User).where(User.email == "maya.patel@demo.quotaforge.local"))
+        user = db.scalar(
+            select(User)
+            .join(OrganizationMembership, OrganizationMembership.user_id == User.id)
+            .where(
+                OrganizationMembership.organization_id == demo_org.id,
+                User.email == "maya.patel@demo.quotaforge.local",
+            )
+        )
     else:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -158,7 +228,7 @@ def demo_login(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"code": "demo_user_missing", "message": "Demo user not seeded yet."},
         )
-    return _create_session_response(
+    return create_session_response(
         db, user=user, request=request, response=response, login_method="demo_switch"
     )
 
@@ -172,6 +242,7 @@ def logout(
     auth.session.revoked_at = utcnow()
     record_audit_event(
         db,
+        organization_id=auth.organization_id,
         actor_user_id=auth.user.id,
         actor_role=auth.user.role,
         action="auth.logout",
@@ -188,7 +259,7 @@ def me(
     auth: AuthContext = Depends(get_auth_context),
     db: Session = Depends(get_db),
 ) -> dict:
-    return _build_user_payload(db, user=auth.user, csrf_token=auth.session.csrf_token)
+    return build_user_payload(db, user=auth.user, csrf_token=auth.session.csrf_token)
 
 
 @router.get("/session")
@@ -199,8 +270,6 @@ def get_session_status(
     """Non-throwing session status endpoint for browser bootstrap without 401 console noise."""
     settings = get_settings()
     if qf_session:
-        from app.core.time import ensure_utc
-
         token_hash = hash_session_token(qf_session)
         session = db.scalar(select(UserSession).where(UserSession.token_hash == token_hash))
         now = utcnow()
@@ -211,7 +280,7 @@ def get_session_status(
         ):
             user = db.get(User, session.user_id)
             if user is not None and user.is_active:
-                payload = _build_user_payload(db, user=user, csrf_token=session.csrf_token)
+                payload = build_user_payload(db, user=user, csrf_token=session.csrf_token)
                 payload["authenticated"] = True
                 return payload
 
@@ -221,4 +290,6 @@ def get_session_status(
         "csrf_token": "",
         "operating_mode": settings.operating_mode,
         "is_demo_mode": settings.is_demo_mode,
+        "allow_self_registration": settings.allow_self_registration,
+        "dev_inbox_enabled": settings.dev_inbox_allowed,
     }

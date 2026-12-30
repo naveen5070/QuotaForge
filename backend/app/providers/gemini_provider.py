@@ -57,12 +57,13 @@ class GeminiProvider(BaseProvider):
         return payload
 
     async def generate_chat_completion(
-        self, request: NormalizedChatRequest
+        self, request: NormalizedChatRequest, *, api_key_override: str | None = None
     ) -> NormalizedChatResponse:
         settings = get_settings()
-        if not settings.gemini_api_key:
+        api_key = api_key_override or settings.gemini_api_key
+        if not api_key:
             raise ProviderError(
-                "Live Gemini provider is not configured on the server.",
+                "Live Gemini provider is not configured for this organization.",
                 code="provider_not_configured",
                 http_status=503,
                 uncertain_outcome=False,
@@ -74,7 +75,7 @@ class GeminiProvider(BaseProvider):
         )
         headers = {
             "Content-Type": "application/json",
-            "x-goog-api-key": settings.gemini_api_key,
+            "x-goog-api-key": api_key,
         }
         payload = self._build_payload(request)
         started = time.perf_counter()

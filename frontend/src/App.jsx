@@ -5,7 +5,16 @@ import { AuthProvider, useAuth } from "./hooks/useAuth";
 import { DashboardLayout } from "./layouts/DashboardLayout";
 import { LandingPage } from "./pages/LandingPage";
 import { LoginPage } from "./pages/LoginPage";
+import { RegisterPage } from "./pages/RegisterPage";
+import { VerifyEmailPage } from "./pages/VerifyEmailPage";
+import { ForgotPasswordPage } from "./pages/ForgotPasswordPage";
+import { ResetPasswordPage } from "./pages/ResetPasswordPage";
+import { AcceptInvitationPage } from "./pages/AcceptInvitationPage";
+import { DevInboxPage } from "./pages/DevInboxPage";
+import { AccountSettingsPage } from "./pages/AccountSettingsPage";
 import { AdminOverview } from "./pages/admin/AdminOverview";
+import { AdminOnboarding } from "./pages/admin/AdminOnboarding";
+import { AdminInvitations } from "./pages/admin/AdminInvitations";
 import { AdminPrograms } from "./pages/admin/AdminPrograms";
 import { AdminParticipants } from "./pages/admin/AdminParticipants";
 import { AdminApiKeys } from "./pages/admin/AdminApiKeys";
@@ -43,6 +52,12 @@ export function AppRoutes() {
     <Routes>
       <Route path="/" element={<LandingPage />} />
       <Route path="/login" element={<LoginPage />} />
+      <Route path="/register" element={<RegisterPage />} />
+      <Route path="/verify-email" element={<VerifyEmailPage />} />
+      <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+      <Route path="/reset-password" element={<ResetPasswordPage />} />
+      <Route path="/accept-invitation" element={<AcceptInvitationPage />} />
+      <Route path="/dev-inbox" element={<DevInboxPage />} />
 
       <Route
         path="/admin"
@@ -53,8 +68,10 @@ export function AppRoutes() {
         }
       >
         <Route index element={<AdminOverview />} />
+        <Route path="onboarding" element={<AdminOnboarding />} />
         <Route path="programs" element={<AdminPrograms />} />
         <Route path="participants" element={<AdminParticipants />} />
+        <Route path="invitations" element={<AdminInvitations />} />
         <Route path="api-keys" element={<AdminApiKeys />} />
         <Route path="usage" element={<AdminOverview />} />
         <Route path="requests" element={<AdminRequests />} />
@@ -62,6 +79,7 @@ export function AppRoutes() {
         <Route path="models" element={<AdminModels />} />
         <Route path="audit" element={<AdminAuditLogs />} />
         <Route path="settings" element={<AdminSettings />} />
+        <Route path="account" element={<AccountSettingsPage />} />
       </Route>
 
       <Route
@@ -77,6 +95,7 @@ export function AppRoutes() {
         <Route path="usage" element={<ParticipantUsage />} />
         <Route path="playground" element={<ParticipantPlayground />} />
         <Route path="docs" element={<ParticipantDocs />} />
+        <Route path="account" element={<AccountSettingsPage />} />
       </Route>
 
       <Route path="*" element={<Navigate to="/" replace />} />

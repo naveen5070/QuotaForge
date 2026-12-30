@@ -39,21 +39,40 @@ QuotaForge defaults to **Demo Mode**, which uses a deterministic simulated LLM p
 
 ## Application Screenshots (Captured in Demo Mode)
 
-| Landing Page | Admin Overview |
+| Landing Page | Organization Registration |
 | --- | --- |
-| ![Landing Page](docs/screenshots/landing.png) | ![Admin Dashboard](docs/screenshots/admin-dashboard.png) |
+| ![Landing Page](docs/screenshots/landing.png) | ![Organization Registration](docs/screenshots/register.png) |
 
-| Participant Dashboard | Interactive API Playground |
+| Guided Onboarding | Participant Invitations |
 | --- | --- |
-| ![Participant Dashboard](docs/screenshots/participant-dashboard.png) | ![API Playground](docs/screenshots/api-playground.png) |
+| ![Guided Onboarding](docs/screenshots/onboarding.png) | ![Participant Invitations](docs/screenshots/invitations.png) |
 
-| Program Management | API Key Management |
+| Admin Overview | Participant Dashboard |
 | --- | --- |
-| ![Program Management](docs/screenshots/program-management.png) | ![API Key Management](docs/screenshots/api-key-management.png) |
+| ![Admin Dashboard](docs/screenshots/admin-dashboard.png) | ![Participant Dashboard](docs/screenshots/participant-dashboard.png) |
 
-| Request Logs | Budget Simulator | Mobile Interface |
+| Interactive API Playground | Program Management |
+| --- | --- |
+| ![API Playground](docs/screenshots/api-playground.png) | ![Program Management](docs/screenshots/program-management.png) |
+
+| API Key Management | Request Logs |
+| --- | --- |
+| ![API Key Management](docs/screenshots/api-key-management.png) | ![Request Logs](docs/screenshots/request-logs.png) |
+
+| Budget Simulator | Local Dev Email Inbox | Mobile Interface |
 | --- | --- | --- |
-| ![Request Logs](docs/screenshots/request-logs.png) | ![Budget Simulator](docs/screenshots/budget-simulator.png) | ![Mobile Interface](docs/screenshots/mobile-interface.png) |
+| ![Budget Simulator](docs/screenshots/budget-simulator.png) | ![Local Dev Email Inbox](docs/screenshots/dev-inbox.png) | ![Mobile Interface](docs/screenshots/mobile-interface.png) |
+
+---
+
+## Self-Service Organization Onboarding & Invitations
+
+New organizations can register directly without seeding demo data or sharing credentials:
+1. Click **Get Started Free** (`/register`) to create an isolated organization and owner account (starts with `$0.00` real provider credits).
+2. Verify email via SMTP or the built-in local test inbox (`/dev-inbox`, enabled only when `APP_ENV!=production`).
+3. Complete the **Guided Onboarding Wizard** (`/admin/onboarding`) to choose **Simulated Provider** or connect your own **Gemini API key** (encrypted server-side via `PROVIDER_ENCRYPTION_KEY`), create a program, and invite participants.
+4. Participants accept their single-use invitation link (`/accept-invitation`), set a password, and generate scoped `qf_live_...` keys.
+5. See [docs/ONBOARDING.md](docs/ONBOARDING.md), [docs/ORGANIZATION_ISOLATION.md](docs/ORGANIZATION_ISOLATION.md), and [docs/FRESH_USER_TEST_REPORT.md](docs/FRESH_USER_TEST_REPORT.md) for details.
 
 ---
 

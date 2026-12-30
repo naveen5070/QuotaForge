@@ -19,7 +19,7 @@ from app.core.config import get_settings
 from app.core.time import ensure_utc, utcnow
 from app.database.session import get_db
 from app.gateway.service import micros_to_usd_str
-from app.models import ApiKey, GatewayRequest, ParticipantProfile, Program, User
+from app.models import ApiKey, GatewayRequest, OrganizationMembership, ParticipantProfile, Program, User
 from app.security.deps import AuthContext, require_admin, require_admin_csrf
 from app.security.passwords import hash_password
 from app.security.redaction import sanitize_csv_cell
@@ -127,12 +127,19 @@ def list_participants(
     status_filter: str | None = Query(default=None, alias="status"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
-    _auth: AuthContext = Depends(require_admin),
+    auth: AuthContext = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> dict:
-    stmt = select(ParticipantProfile).join(User, User.id == ParticipantProfile.user_id)
-    count_stmt = select(func.count(ParticipantProfile.id)).join(
-        User, User.id == ParticipantProfile.user_id
+    org_id = auth.organization_id
+    stmt = (
+        select(ParticipantProfile)
+        .join(User, User.id == ParticipantProfile.user_id)
+        .where(ParticipantProfile.organization_id == org_id)
+    )
+    count_stmt = (
+        select(func.count(ParticipantProfile.id))
+        .join(User, User.id == ParticipantProfile.user_id)
+        .where(ParticipantProfile.organization_id == org_id)
     )
 
     if search and search.strip():
@@ -172,7 +179,7 @@ def create_participant(
         raise HTTPException(status_code=409, detail="A user with this email already exists.")
 
     prog = db.get(Program, payload.program_id)
-    if prog is None:
+    if prog is None or prog.organization_id != auth.organization_id:
         raise HTTPException(status_code=404, detail="Program not found.")
 
     raw_pw = payload.password or secrets.token_urlsafe(16)
@@ -182,9 +189,19 @@ def create_participant(
         password_hash=hash_password(raw_pw),
         role="participant",
         is_active=True,
+        email_verified=True,
+        email_verified_at=utcnow(),
     )
     db.add(user)
     db.flush()
+    db.add(
+        OrganizationMembership(
+            organization_id=prog.organization_id,
+            user_id=user.id,
+            role="participant",
+            is_active=True,
+        )
+    )
 
     prof = ParticipantProfile(
         user_id=user.id,
@@ -259,7 +276,7 @@ def download_csv_template(_auth: AuthContext = Depends(require_admin)) -> Respon
 @router.post("/csv-preview")
 async def preview_csv_import(
     file: UploadFile = File(...),
-    _auth: AuthContext = Depends(require_admin_csrf),
+    auth: AuthContext = Depends(require_admin_csrf),
     db: Session = Depends(get_db),
 ) -> dict:
     if not file.filename or not file.filename.lower().endswith(".csv"):
@@ -282,7 +299,7 @@ async def preview_csv_import(
         )
 
     programs_by_key: dict[str, Program] = {}
-    for p in db.scalars(select(Program)).all():
+    for p in db.scalars(select(Program).where(Program.organization_id == auth.organization_id)).all():
         programs_by_key[p.name.lower()] = p
         programs_by_key[p.slug.lower()] = p
 
@@ -363,7 +380,7 @@ def confirm_csv_import(
     db: Session = Depends(get_db),
 ) -> dict:
     programs_by_key: dict[str, Program] = {}
-    for p in db.scalars(select(Program)).all():
+    for p in db.scalars(select(Program).where(Program.organization_id == auth.organization_id)).all():
         programs_by_key[p.name.lower()] = p
         programs_by_key[p.slug.lower()] = p
 
@@ -394,9 +411,19 @@ def confirm_csv_import(
             password_hash=hash_password(secrets.token_urlsafe(16)),
             role="participant",
             is_active=True,
+            email_verified=True,
+            email_verified_at=utcnow(),
         )
         db.add(user)
         db.flush()
+        db.add(
+            OrganizationMembership(
+                organization_id=prog.organization_id,
+                user_id=user.id,
+                role="participant",
+                is_active=True,
+            )
+        )
 
         prof = ParticipantProfile(
             user_id=user.id,
@@ -434,10 +461,14 @@ def confirm_csv_import(
 
 @router.get("/export.csv")
 def export_participants_csv(
-    _auth: AuthContext = Depends(require_admin),
+    auth: AuthContext = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> Response:
-    rows = db.scalars(select(ParticipantProfile).order_by(ParticipantProfile.id.asc())).all()
+    rows = db.scalars(
+        select(ParticipantProfile)
+        .where(ParticipantProfile.organization_id == auth.organization_id)
+        .order_by(ParticipantProfile.id.asc())
+    ).all()
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(
@@ -464,15 +495,20 @@ def export_participants_csv(
     )
 
 
+def _get_org_participant(db: Session, participant_id: int, org_id: int | None) -> ParticipantProfile:
+    prof = db.get(ParticipantProfile, participant_id)
+    if prof is None or prof.organization_id != org_id:
+        raise HTTPException(status_code=404, detail="Participant not found.")
+    return prof
+
+
 @router.get("/{participant_id}")
 def get_participant_detail(
     participant_id: int,
-    _auth: AuthContext = Depends(require_admin),
+    auth: AuthContext = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> dict:
-    prof = db.get(ParticipantProfile, participant_id)
-    if prof is None:
-        raise HTTPException(status_code=404, detail="Participant not found.")
+    prof = _get_org_participant(db, participant_id, auth.organization_id)
 
     keys = db.scalars(
         select(ApiKey).where(ApiKey.participant_id == prof.id).order_by(ApiKey.created_at.desc())
@@ -520,14 +556,13 @@ def update_participant(
     auth: AuthContext = Depends(require_admin_csrf),
     db: Session = Depends(get_db),
 ) -> dict:
-    prof = db.get(ParticipantProfile, participant_id)
-    if prof is None:
-        raise HTTPException(status_code=404, detail="Participant not found.")
+    prof = _get_org_participant(db, participant_id, auth.organization_id)
     user = db.get(User, prof.user_id)
     if payload.name is not None and user is not None:
         user.name = payload.name.strip()
     if payload.program_id is not None:
-        if db.get(Program, payload.program_id) is None:
+        prog = db.get(Program, payload.program_id)
+        if prog is None or prog.organization_id != auth.organization_id:
             raise HTTPException(status_code=404, detail="Program not found.")
         prof.program_id = payload.program_id
     if payload.expires_at is not None:
@@ -554,9 +589,7 @@ def adjust_participant_budget(
     auth: AuthContext = Depends(require_admin_csrf),
     db: Session = Depends(get_db),
 ) -> dict:
-    prof = db.get(ParticipantProfile, participant_id)
-    if prof is None:
-        raise HTTPException(status_code=404, detail="Participant not found.")
+    prof = _get_org_participant(db, participant_id, auth.organization_id)
 
     delta = _usd_to_micros(payload.delta_usd)
     try:
@@ -591,12 +624,11 @@ def suspend_participant(
     auth: AuthContext = Depends(require_admin_csrf),
     db: Session = Depends(get_db),
 ) -> dict:
-    prof = db.get(ParticipantProfile, participant_id)
-    if prof is None:
-        raise HTTPException(status_code=404, detail="Participant not found.")
+    prof = _get_org_participant(db, participant_id, auth.organization_id)
     prof.status = "suspended"
     record_audit_event(
         db,
+        organization_id=auth.organization_id,
         actor_user_id=auth.user.id,
         actor_role="admin",
         action="participant.suspend",
@@ -613,12 +645,11 @@ def activate_participant(
     auth: AuthContext = Depends(require_admin_csrf),
     db: Session = Depends(get_db),
 ) -> dict:
-    prof = db.get(ParticipantProfile, participant_id)
-    if prof is None:
-        raise HTTPException(status_code=404, detail="Participant not found.")
+    prof = _get_org_participant(db, participant_id, auth.organization_id)
     prof.status = "active"
     record_audit_event(
         db,
+        organization_id=auth.organization_id,
         actor_user_id=auth.user.id,
         actor_role="admin",
         action="participant.activate",
@@ -635,9 +666,7 @@ def revoke_participant(
     auth: AuthContext = Depends(require_admin_csrf),
     db: Session = Depends(get_db),
 ) -> dict:
-    prof = db.get(ParticipantProfile, participant_id)
-    if prof is None:
-        raise HTTPException(status_code=404, detail="Participant not found.")
+    prof = _get_org_participant(db, participant_id, auth.organization_id)
     prof.status = "revoked"
     now = utcnow()
     for key in db.scalars(

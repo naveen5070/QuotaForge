@@ -1,4 +1,4 @@
-"""Authentication and authorization dependencies for FastAPI."""
+"""Authentication and multi-tenant authorization dependencies for FastAPI."""
 
 from __future__ import annotations
 
@@ -11,7 +11,13 @@ from sqlalchemy.orm import Session
 
 from app.core.time import ensure_utc, utcnow
 from app.database.session import get_db
-from app.models import ParticipantProfile, User, UserSession
+from app.models import (
+    Organization,
+    OrganizationMembership,
+    ParticipantProfile,
+    User,
+    UserSession,
+)
 from app.security.tokens import hash_session_token
 
 SESSION_COOKIE_NAME = "qf_session"
@@ -21,6 +27,9 @@ SESSION_COOKIE_NAME = "qf_session"
 class AuthContext:
     user: User
     session: UserSession
+    membership: OrganizationMembership | None
+    organization: Organization | None
+    organization_id: int | None
     participant: ParticipantProfile | None
 
 
@@ -29,7 +38,7 @@ def get_auth_context(
     db: Session = Depends(get_db),
     qf_session: str | None = Cookie(default=None, alias=SESSION_COOKIE_NAME),
 ) -> AuthContext:
-    """Resolve and validate the current authenticated user from HttpOnly session cookie."""
+    """Resolve and validate the current authenticated user and their server-derived organization."""
     if not qf_session:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -62,8 +71,29 @@ def get_auth_context(
             select(ParticipantProfile).where(ParticipantProfile.user_id == user.id)
         )
 
+    membership = db.scalar(
+        select(OrganizationMembership)
+        .where(
+            OrganizationMembership.user_id == user.id,
+            OrganizationMembership.is_active == True,  # noqa: E712
+        )
+        .order_by(OrganizationMembership.id.asc())
+    )
+    org = db.get(Organization, membership.organization_id) if membership else None
+    if org is None and participant is not None:
+        org = db.get(Organization, participant.organization_id)
+
+    org_id = org.id if org else None
     request.state.auth_user_id = user.id
-    return AuthContext(user=user, session=session, participant=participant)
+    request.state.auth_org_id = org_id
+    return AuthContext(
+        user=user,
+        session=session,
+        membership=membership,
+        organization=org,
+        organization_id=org_id,
+        participant=participant,
+    )
 
 
 def require_csrf(
@@ -82,28 +112,32 @@ def require_csrf(
 
 
 def require_admin(auth: AuthContext = Depends(get_auth_context)) -> AuthContext:
-    """Require administrator role."""
-    if auth.user.role != "admin":
+    """Require organization owner or administrator membership."""
+    if (
+        auth.user.role != "admin"
+        or auth.organization_id is None
+        or auth.membership is None
+        or auth.membership.role not in ("owner", "admin")
+    ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail={"code": "forbidden", "message": "Administrator privileges required."},
+            detail={"code": "forbidden", "message": "Organization administrator privileges required."},
         )
     return auth
 
 
 def require_admin_csrf(auth: AuthContext = Depends(require_csrf)) -> AuthContext:
-    """Require administrator role and valid CSRF token."""
-    if auth.user.role != "admin":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail={"code": "forbidden", "message": "Administrator privileges required."},
-        )
-    return auth
+    """Require organization owner/admin membership and valid CSRF token."""
+    return require_admin(auth)
 
 
 def require_participant(auth: AuthContext = Depends(get_auth_context)) -> AuthContext:
-    """Require participant role with an active profile."""
-    if auth.user.role != "participant" or auth.participant is None:
+    """Require participant role with an active profile and organization."""
+    if (
+        auth.user.role != "participant"
+        or auth.participant is None
+        or auth.organization_id is None
+    ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={"code": "forbidden", "message": "Participant profile required."},
@@ -113,9 +147,4 @@ def require_participant(auth: AuthContext = Depends(get_auth_context)) -> AuthCo
 
 def require_participant_csrf(auth: AuthContext = Depends(require_csrf)) -> AuthContext:
     """Require participant role and valid CSRF token."""
-    if auth.user.role != "participant" or auth.participant is None:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail={"code": "forbidden", "message": "Participant profile required."},
-        )
-    return auth
+    return require_participant(auth)

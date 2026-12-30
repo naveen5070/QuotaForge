@@ -183,4 +183,33 @@ describe("QuotaForge Frontend", () => {
       expect(screen.getByText(/Budget Threshold Notice \(83% used\)/i)).toBeInTheDocument();
     });
   });
+
+  it("renders organization registration form and self-service login links", async () => {
+    global.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({ "content-type": "application/json" }),
+      json: async () => ({
+        authenticated: false,
+        user: null,
+        csrf_token: "",
+        operating_mode: "demo",
+        is_demo_mode: true,
+        allow_self_registration: true,
+        dev_inbox_enabled: true,
+      }),
+    });
+
+    window.history.pushState({}, "", "/register");
+    render(<App />);
+    expect(await screen.findByText(/Create your organization/i)).toBeInTheDocument();
+    expect(screen.getByPlaceholderText(/University AI Lab/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Create account/i })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("link", { name: /Sign in/i }));
+    expect(await screen.findByText(/Sign in to your account/i)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Forgot password\?/i })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Create organization/i })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Accept invitation/i })).toBeInTheDocument();
+  });
 });

@@ -34,8 +34,10 @@ from app.models import (
     GatewayRequest,
     ModelCatalog,
     ModelPricingVersion,
+    Organization,
     ParticipantProfile,
     Program,
+    ProviderCredential,
     User,
 )
 from app.providers.base import ChatMessage, NormalizedChatRequest, ProviderError
@@ -48,6 +50,7 @@ from app.schemas.gateway import (
     GatewayUsageSchema,
     QuotaForgeMetadata,
 )
+from app.security.encryption import decrypt_provider_secret
 from app.security.tokens import hash_api_key
 from app.services.audit import record_audit_event
 
@@ -146,7 +149,8 @@ async def execute_gateway_chat(
         )
     user = db.get(User, participant.user_id)
     program = db.get(Program, participant.program_id)
-    if user is None or program is None:
+    org = db.get(Organization, participant.organization_id)
+    if user is None or program is None or org is None:
         _raise_gateway_error(
             status.HTTP_401_UNAUTHORIZED,
             "invalid_account_context",
@@ -154,7 +158,8 @@ async def execute_gateway_chat(
             request_id,
         )
 
-    is_sim = settings.is_demo_mode
+    org_is_simulated = org.is_demo or org.operating_mode == "simulated"
+    is_sim = settings.is_demo_mode or org_is_simulated
 
     # 5. Check account status & expiry
     p_expires = ensure_utc(participant.expires_at)
@@ -254,14 +259,14 @@ async def execute_gateway_chat(
             request_id,
         )
 
-    if settings.is_demo_mode and model.provider != "demo":
+    if (settings.is_demo_mode or org_is_simulated) and model.provider != "demo":
         _raise_gateway_error(
             status.HTTP_400_BAD_REQUEST,
             "model_mode_mismatch",
-            f"Model '{payload.model}' requires LIVE mode; DEMO mode only serves simulated models.",
+            f"Model '{payload.model}' requires LIVE provider mode; this organization is in simulated mode.",
             request_id,
         )
-    if not settings.is_demo_mode and model.provider == "demo":
+    if not settings.is_demo_mode and not org_is_simulated and model.provider == "demo":
         _raise_gateway_error(
             status.HTTP_400_BAD_REQUEST,
             "model_mode_mismatch",
@@ -534,8 +539,31 @@ async def execute_gateway_chat(
             temperature=payload.temperature,
         )
 
+        api_key_override: str | None = None
+        if model.provider == "gemini":
+            if org.is_demo:
+                _raise_gateway_error(
+                    status.HTTP_403_FORBIDDEN,
+                    "demo_org_live_blocked",
+                    "Demo organizations cannot invoke live providers.",
+                    request_id,
+                )
+            cred = db.scalar(
+                select(ProviderCredential).where(
+                    ProviderCredential.organization_id == org.id,
+                    ProviderCredential.provider == "gemini",
+                )
+            )
+            if cred is not None:
+                api_key_override = decrypt_provider_secret(cred.encrypted_api_key)
+
         try:
-            provider_resp = await provider.generate_chat_completion(norm_req)
+            if model.provider == "gemini":
+                provider_resp = await provider.generate_chat_completion(
+                    norm_req, api_key_override=api_key_override
+                )
+            else:
+                provider_resp = await provider.generate_chat_completion(norm_req)
         except ProviderError as exc:
             if exc.uncertain_outcome:
                 mark_reservation_unresolved(

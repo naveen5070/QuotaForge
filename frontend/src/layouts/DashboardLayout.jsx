@@ -8,15 +8,19 @@ import {
   Cpu,
   FileSearch,
   FolderKanban,
+  Inbox,
   KeyRound,
   LayoutDashboard,
   LogOut,
+  MailPlus,
   Menu,
   Moon,
+  Rocket,
   Settings,
   ShieldCheck,
   Sun,
   Terminal,
+  UserCog,
   Users,
   X,
 } from "lucide-react";
@@ -25,8 +29,10 @@ import { useAuth } from "../hooks/useAuth";
 
 const ADMIN_NAV = [
   { to: "/admin", label: "Overview", icon: LayoutDashboard, end: true },
+  { to: "/admin/onboarding", label: "Onboarding", icon: Rocket },
   { to: "/admin/programs", label: "Programs", icon: FolderKanban },
   { to: "/admin/participants", label: "Participants", icon: Users },
+  { to: "/admin/invitations", label: "Invitations", icon: MailPlus },
   { to: "/admin/api-keys", label: "API Keys", icon: KeyRound },
   { to: "/admin/usage", label: "Usage", icon: BarChart3 },
   { to: "/admin/requests", label: "Request Logs", icon: Activity },
@@ -34,6 +40,7 @@ const ADMIN_NAV = [
   { to: "/admin/models", label: "Models and Pricing", icon: Cpu },
   { to: "/admin/audit", label: "Audit Logs", icon: FileSearch },
   { to: "/admin/settings", label: "Settings", icon: Settings },
+  { to: "/admin/account", label: "Account", icon: UserCog },
 ];
 
 const PARTICIPANT_NAV = [
@@ -42,10 +49,11 @@ const PARTICIPANT_NAV = [
   { to: "/participant/usage", label: "Usage", icon: BarChart3 },
   { to: "/participant/playground", label: "Playground", icon: Terminal },
   { to: "/participant/docs", label: "Documentation", icon: BookOpen },
+  { to: "/participant/account", label: "Account", icon: UserCog },
 ];
 
 export function DashboardLayout({ role }) {
-  const { user, isDemoMode, demoLogin, logout, darkMode, setDarkMode } = useAuth();
+  const { user, isDemoMode, devInboxEnabled, demoLogin, logout, darkMode, setDarkMode } = useAuth();
   const navigate = useNavigate();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [switching, setSwitching] = useState(false);
@@ -173,9 +181,21 @@ export function DashboardLayout({ role }) {
       )}
 
       <div className="flex min-w-0 flex-1 flex-col">
-        {isDemoMode && (
+        {(isDemoMode || user?.organization?.is_demo) && (
           <div className="border-b border-amber-200 bg-amber-50 px-4 py-1.5 text-xs font-medium text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
             DEMO MODE — Responses use a deterministic simulated provider and synthetic historical data. No external API credits are consumed.
+          </div>
+        )}
+
+        {user && !user.email_verified && !user?.organization?.is_demo && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-sky-200 bg-sky-50 px-4 py-1.5 text-xs text-sky-900 dark:border-sky-900/60 dark:bg-sky-950/40 dark:text-sky-200">
+            <span>Please verify your email address ({user.email}) to secure your account.</span>
+            {devInboxEnabled && (
+              <NavLink to="/dev-inbox" className="inline-flex items-center gap-1 font-semibold underline">
+                <Inbox className="h-3.5 w-3.5" />
+                Open local test inbox
+              </NavLink>
+            )}
           </div>
         )}
 

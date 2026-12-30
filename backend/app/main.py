@@ -8,9 +8,21 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import admin_analytics, admin_ops, admin_participants, admin_programs, auth, gateway, health, participant
+from app.api import (
+    admin_analytics,
+    admin_ops,
+    admin_participants,
+    admin_programs,
+    auth,
+    auth_self_service,
+    gateway,
+    health,
+    invitations,
+    onboarding,
+    participant,
+)
 from app.core.config import get_settings
-from app.database.seed import seed_demo_database
+from app.database.seed import ensure_models_and_pricing, seed_demo_database
 from app.database.session import Base, SessionLocal, engine
 
 
@@ -20,8 +32,9 @@ async def lifespan(_app: FastAPI):
     settings.validate_startup()
     if os.getenv("SKIP_STARTUP_INIT") != "1":
         Base.metadata.create_all(bind=engine)
-        if settings.is_demo_mode:
-            with SessionLocal() as db:
+        with SessionLocal() as db:
+            ensure_models_and_pricing(db)
+            if settings.is_demo_mode:
                 seed_demo_database(db, force_reset=False)
     yield
 
@@ -46,6 +59,9 @@ def create_app() -> FastAPI:
     app.include_router(health.router)
     app.include_router(gateway.router)
     app.include_router(auth.router)
+    app.include_router(auth_self_service.router)
+    app.include_router(onboarding.router)
+    app.include_router(invitations.router)
     app.include_router(participant.router)
     app.include_router(admin_analytics.router)
     app.include_router(admin_programs.router)

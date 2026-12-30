@@ -7,11 +7,10 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.accounting.ledger import available_micros, get_or_create_budget_account
-from app.core.config import get_settings
 from app.core.time import ensure_utc, utcnow
 from app.database.session import get_db
 from app.gateway.service import execute_gateway_chat, micros_to_usd_str
-from app.models import ApiKey, GatewayRequest, ModelCatalog, ParticipantProfile, Program
+from app.models import ApiKey, GatewayRequest, ModelCatalog, Organization, ParticipantProfile, Program
 from app.schemas.gateway import ChatCompletionRequest, ChatCompletionResponse
 from app.security.tokens import hash_api_key
 
@@ -83,9 +82,10 @@ def list_gateway_models(
     authorization: str | None = Header(default=None),
     db: Session = Depends(get_db),
 ) -> dict:
-    settings = get_settings()
     raw_key = _extract_bearer_token(authorization)
     api_key, _participant, program = _resolve_active_key_context(db, raw_key)
+    org = db.get(Organization, program.organization_id)
+    use_simulated = org is None or org.is_demo or org.operating_mode == "simulated"
 
     allowed = set(program.allowed_models_json or [])
     if api_key.allowed_models_json is not None:
@@ -98,9 +98,9 @@ def list_gateway_models(
     for m in models:
         if m.model_id not in allowed:
             continue
-        if settings.is_demo_mode and m.provider != "demo":
+        if use_simulated and m.provider != "demo":
             continue
-        if not settings.is_demo_mode and m.provider == "demo":
+        if not use_simulated and m.provider == "demo":
             continue
         data.append(
             {

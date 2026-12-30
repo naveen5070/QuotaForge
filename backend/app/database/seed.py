@@ -22,6 +22,7 @@ from app.models import (
     ModelCatalog,
     ModelPricingVersion,
     Organization,
+    OrganizationMembership,
     ParticipantProfile,
     Program,
     User,
@@ -125,6 +126,11 @@ def _ensure_models_and_pricing(db: Session) -> None:
             )
 
 
+def ensure_models_and_pricing(db: Session) -> None:
+    _ensure_models_and_pricing(db)
+    db.commit()
+
+
 def seed_demo_database(db: Session, *, force_reset: bool = False) -> None:
     """Populate deterministic synthetic demo data. Safe and idempotent unless force_reset=True."""
     if force_reset:
@@ -137,6 +143,7 @@ def seed_demo_database(db: Session, *, force_reset: bool = False) -> None:
             ApiKey,
             ParticipantProfile,
             Program,
+            OrganizationMembership,
             UserSession,
             User,
             Organization,
@@ -146,15 +153,25 @@ def seed_demo_database(db: Session, *, force_reset: bool = False) -> None:
             db.execute(delete(model))
         db.commit()
 
-    existing_org = db.scalar(select(Organization).limit(1))
-    if existing_org is not None:
+    existing_demo = db.scalar(select(Organization).where(Organization.is_demo == True).limit(1))  # noqa: E712
+    if existing_demo is not None:
         return
 
     rng = random.Random(20261230)
     now = utcnow()
     _ensure_models_and_pricing(db)
 
-    org = Organization(name="QuotaForge Demo Organization", slug="quotaforge-demo-org")
+    org = Organization(
+        name="QuotaForge Demo Organization",
+        slug="quotaforge-demo-org",
+        is_demo=True,
+        operating_mode="simulated",
+        intended_use="Hackathon & Evaluation Demo",
+        expected_participants=50,
+        timezone="UTC",
+        onboarding_step=6,
+        onboarding_completed_at=now,
+    )
     db.add(org)
     db.flush()
 
@@ -165,9 +182,19 @@ def seed_demo_database(db: Session, *, force_reset: bool = False) -> None:
         password_hash=hash_password("DemoAdmin!2026"),
         role="admin",
         is_active=True,
+        email_verified=True,
+        email_verified_at=now,
     )
     db.add(admin_user)
     db.flush()
+    db.add(
+        OrganizationMembership(
+            organization_id=org.id,
+            user_id=admin_user.id,
+            role="owner",
+            is_active=True,
+        )
+    )
 
     # Org budget: $2,500.00
     allocate_or_adjust_budget(
@@ -294,9 +321,19 @@ def seed_demo_database(db: Session, *, force_reset: bool = False) -> None:
             password_hash=demo_pw_hash,
             role="participant",
             is_active=(p_status != "revoked"),
+            email_verified=True,
+            email_verified_at=now,
         )
         db.add(user)
         db.flush()
+        db.add(
+            OrganizationMembership(
+                organization_id=org.id,
+                user_id=user.id,
+                role="participant",
+                is_active=(p_status != "revoked"),
+            )
+        )
 
         alloc_micros = prog.default_participant_budget_micros
         prof = ParticipantProfile(
@@ -525,6 +562,7 @@ def seed_demo_database(db: Session, *, force_reset: bool = False) -> None:
 
     db.add(
         AuditEvent(
+            organization_id=org.id,
             actor_user_id=admin_user.id,
             actor_role="admin",
             action="demo.seed_initialized",

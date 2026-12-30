@@ -50,9 +50,11 @@ def analytics_overview(
     model_id: str | None = Query(default=None),
     participant_id: int | None = Query(default=None),
     status_filter: str | None = Query(default=None, alias="status"),
-    _auth: AuthContext = Depends(require_admin),
+    auth: AuthContext = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> dict:
+    org_id = auth.organization_id
+    assert org_id is not None
     now = utcnow()
     if start_date:
         start_dt = ensure_utc(datetime.fromisoformat(start_date)) or (now - timedelta(days=30))
@@ -61,6 +63,7 @@ def analytics_overview(
     end_dt = ensure_utc(datetime.fromisoformat(end_date)) if end_date else now
 
     req_query = select(GatewayRequest).where(
+        GatewayRequest.organization_id == org_id,
         GatewayRequest.created_at >= start_dt,
         GatewayRequest.created_at <= end_dt,
     )
@@ -75,14 +78,18 @@ def analytics_overview(
 
     requests_rows = db.scalars(req_query.order_by(GatewayRequest.created_at.asc())).all()
 
-    p_query = select(ParticipantProfile)
+    p_query = select(ParticipantProfile).where(ParticipantProfile.organization_id == org_id)
     if program_id is not None:
         p_query = p_query.where(ParticipantProfile.program_id == program_id)
     participants = db.scalars(p_query).all()
     total_participants = len(participants)
     active_participants = sum(1 for p in participants if p.status == "active")
 
-    k_query = select(func.count(ApiKey.id)).where(ApiKey.status == "active")
+    k_query = (
+        select(func.count(ApiKey.id))
+        .join(Program, Program.id == ApiKey.program_id)
+        .where(Program.organization_id == org_id, ApiKey.status == "active")
+    )
     if program_id is not None:
         k_query = k_query.where(ApiKey.program_id == program_id)
     active_keys = int(db.scalar(k_query) or 0)
@@ -99,7 +106,7 @@ def analytics_overview(
     p95_latency_ms = latencies[min(len(latencies) - 1, int(len(latencies) * 0.95))] if latencies else 0
 
     # Organization & participant budget accounts
-    org = db.scalar(select(Organization).limit(1))
+    org = db.get(Organization, org_id)
     org_acct = (
         db.scalar(
             select(BudgetAccount).where(
@@ -191,7 +198,9 @@ def analytics_overview(
     ]
 
     # Chart 5: Budget consumption by program
-    programs = db.scalars(select(Program).order_by(Program.id.asc())).all()
+    programs = db.scalars(
+        select(Program).where(Program.organization_id == org_id).order_by(Program.id.asc())
+    ).all()
     budget_consumption = []
     for prog in programs:
         pa = db.scalar(
@@ -248,7 +257,8 @@ def analytics_overview(
     unresolved_count = int(
         db.scalar(
             select(func.count(BudgetReservation.id)).where(
-                BudgetReservation.status == "unresolved"
+                BudgetReservation.organization_id == org_id,
+                BudgetReservation.status == "unresolved",
             )
         )
         or 0

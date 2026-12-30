@@ -13,6 +13,7 @@ from app.security.redaction import redact_dict
 def record_audit_event(
     db: Session,
     *,
+    organization_id: int | None = None,
     actor_user_id: int | None,
     actor_role: str,
     action: str,
@@ -21,8 +22,9 @@ def record_audit_event(
     metadata: dict[str, Any] | None = None,
     ip_address: str | None = None,
 ) -> AuditEvent:
-    """Persist a redacted audit event."""
+    """Persist a redacted, tenant-scoped audit event."""
     event = AuditEvent(
+        organization_id=organization_id,
         actor_user_id=actor_user_id,
         actor_role=actor_role,
         action=action,

@@ -112,10 +112,14 @@ def _serialize_program(db: Session, prog: Program) -> dict:
 
 @router.get("")
 def list_programs(
-    _auth: AuthContext = Depends(require_admin),
+    auth: AuthContext = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> dict:
-    programs = db.scalars(select(Program).order_by(Program.created_at.desc())).all()
+    programs = db.scalars(
+        select(Program)
+        .where(Program.organization_id == auth.organization_id)
+        .order_by(Program.created_at.desc())
+    ).all()
     return {"items": [_serialize_program(db, p) for p in programs]}
 
 
@@ -130,11 +134,8 @@ def create_program(
     if ends <= starts:
         raise HTTPException(status_code=400, detail="ends_at must be after starts_at.")
 
-    org = db.scalar(select(Organization).limit(1))
-    if org is None:
-        org = Organization(name="QuotaForge Default Org", slug="default-org")
-        db.add(org)
-        db.flush()
+    org_id = auth.organization_id
+    assert org_id is not None
 
     base_slug = _slugify(payload.name)
     slug = base_slug
@@ -152,7 +153,7 @@ def create_program(
     )
 
     prog = Program(
-        organization_id=org.id,
+        organization_id=org_id,
         name=payload.name.strip(),
         slug=slug,
         description=payload.description.strip(),
@@ -179,8 +180,23 @@ def create_program(
         actor_user_id=auth.user.id,
         entry_type="allocation",
     )
+    org = db.get(Organization, org_id)
+    if org is not None and not org.is_demo and org.operating_mode == "simulated":
+        org_acct = get_or_create_budget_account(db, "organization", org.id, 0)
+        if available_micros(org_acct) < total_micros:
+            topup = total_micros - available_micros(org_acct)
+            allocate_or_adjust_budget(
+                db,
+                scope_type="organization",
+                scope_id=org.id,
+                delta_micros=topup,
+                description=f"Simulated organization budget for program '{prog.name}'",
+                actor_user_id=auth.user.id,
+                entry_type="allocation",
+            )
     record_audit_event(
         db,
+        organization_id=org_id,
         actor_user_id=auth.user.id,
         actor_role="admin",
         action="program.create",
@@ -193,15 +209,20 @@ def create_program(
     return _serialize_program(db, prog)
 
 
+def _get_org_program(db: Session, program_id: int, org_id: int | None) -> Program:
+    prog = db.get(Program, program_id)
+    if prog is None or prog.organization_id != org_id:
+        raise HTTPException(status_code=404, detail="Program not found.")
+    return prog
+
+
 @router.get("/{program_id}")
 def get_program(
     program_id: int,
-    _auth: AuthContext = Depends(require_admin),
+    auth: AuthContext = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> dict:
-    prog = db.get(Program, program_id)
-    if prog is None:
-        raise HTTPException(status_code=404, detail="Program not found.")
+    prog = _get_org_program(db, program_id, auth.organization_id)
     return _serialize_program(db, prog)
 
 
@@ -212,9 +233,7 @@ def update_program(
     auth: AuthContext = Depends(require_admin_csrf),
     db: Session = Depends(get_db),
 ) -> dict:
-    prog = db.get(Program, program_id)
-    if prog is None:
-        raise HTTPException(status_code=404, detail="Program not found.")
+    prog = _get_org_program(db, program_id, auth.organization_id)
 
     if payload.name is not None:
         prog.name = payload.name.strip()
@@ -272,12 +291,11 @@ def pause_program(
     auth: AuthContext = Depends(require_admin_csrf),
     db: Session = Depends(get_db),
 ) -> dict:
-    prog = db.get(Program, program_id)
-    if prog is None:
-        raise HTTPException(status_code=404, detail="Program not found.")
+    prog = _get_org_program(db, program_id, auth.organization_id)
     prog.status = "paused"
     record_audit_event(
         db,
+        organization_id=auth.organization_id,
         actor_user_id=auth.user.id,
         actor_role="admin",
         action="program.pause",
@@ -294,14 +312,13 @@ def resume_program(
     auth: AuthContext = Depends(require_admin_csrf),
     db: Session = Depends(get_db),
 ) -> dict:
-    prog = db.get(Program, program_id)
-    if prog is None:
-        raise HTTPException(status_code=404, detail="Program not found.")
+    prog = _get_org_program(db, program_id, auth.organization_id)
     if (ensure_utc(prog.ends_at) or utcnow()) <= utcnow():
         raise HTTPException(status_code=400, detail="Cannot resume an expired program; extend ends_at first.")
     prog.status = "active"
     record_audit_event(
         db,
+        organization_id=auth.organization_id,
         actor_user_id=auth.user.id,
         actor_role="admin",
         action="program.resume",
@@ -319,9 +336,7 @@ def bulk_credit_management(
     auth: AuthContext = Depends(require_admin_csrf),
     db: Session = Depends(get_db),
 ) -> dict:
-    prog = db.get(Program, program_id)
-    if prog is None:
-        raise HTTPException(status_code=404, detail="Program not found.")
+    prog = _get_org_program(db, program_id, auth.organization_id)
 
     p_query = select(ParticipantProfile).where(ParticipantProfile.program_id == prog.id)
     if payload.participant_ids:
@@ -389,12 +404,10 @@ def bulk_credit_management(
 @router.get("/{program_id}/report.csv")
 def export_program_completion_report(
     program_id: int,
-    _auth: AuthContext = Depends(require_admin),
+    auth: AuthContext = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> Response:
-    prog = db.get(Program, program_id)
-    if prog is None:
-        raise HTTPException(status_code=404, detail="Program not found.")
+    prog = _get_org_program(db, program_id, auth.organization_id)
 
     participants = db.scalars(
         select(ParticipantProfile).where(ParticipantProfile.program_id == prog.id)

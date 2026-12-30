@@ -85,10 +85,14 @@ def list_admin_api_keys(
     participant_id: int | None = Query(default=None),
     program_id: int | None = Query(default=None),
     status_filter: str | None = Query(default=None, alias="status"),
-    _auth: AuthContext = Depends(require_admin),
+    auth: AuthContext = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> dict:
-    stmt = select(ApiKey)
+    stmt = (
+        select(ApiKey)
+        .join(Program, Program.id == ApiKey.program_id)
+        .where(Program.organization_id == auth.organization_id)
+    )
     if participant_id is not None:
         stmt = stmt.where(ApiKey.participant_id == participant_id)
     if program_id is not None:
@@ -142,7 +146,7 @@ def admin_create_api_key(
     db: Session = Depends(get_db),
 ) -> dict:
     prof = db.get(ParticipantProfile, payload.participant_id)
-    if prof is None:
+    if prof is None or prof.organization_id != auth.organization_id:
         raise HTTPException(status_code=404, detail="Participant not found.")
 
     settings = get_settings()
@@ -195,7 +199,8 @@ def admin_revoke_api_key(
     db: Session = Depends(get_db),
 ) -> dict:
     key = db.get(ApiKey, key_id)
-    if key is None:
+    prog = db.get(Program, key.program_id) if key else None
+    if key is None or prog is None or prog.organization_id != auth.organization_id:
         raise HTTPException(status_code=404, detail="API key not found.")
     key.status = "revoked"
     key.revoked_at = utcnow()
@@ -219,7 +224,8 @@ def admin_rotate_api_key(
     db: Session = Depends(get_db),
 ) -> dict:
     old_key = db.get(ApiKey, key_id)
-    if old_key is None:
+    prog = db.get(Program, old_key.program_id) if old_key else None
+    if old_key is None or prog is None or prog.organization_id != auth.organization_id:
         raise HTTPException(status_code=404, detail="API key not found.")
     if old_key.status != "active":
         raise HTTPException(status_code=400, detail="Only active keys can be rotated.")
@@ -396,11 +402,13 @@ def list_admin_requests(
     accounting_state: str | None = Query(default=None),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=25, ge=1, le=100),
-    _auth: AuthContext = Depends(require_admin),
+    auth: AuthContext = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> dict:
-    stmt = select(GatewayRequest)
-    count_stmt = select(func.count(GatewayRequest.id))
+    stmt = select(GatewayRequest).where(GatewayRequest.organization_id == auth.organization_id)
+    count_stmt = select(func.count(GatewayRequest.id)).where(
+        GatewayRequest.organization_id == auth.organization_id
+    )
 
     if search and search.strip():
         like = f"%{search.strip()}%"
@@ -488,10 +496,15 @@ def list_admin_requests(
 @router.get("/requests/{request_id}")
 def get_request_detail(
     request_id: str,
-    _auth: AuthContext = Depends(require_admin),
+    auth: AuthContext = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> dict:
-    req = db.scalar(select(GatewayRequest).where(GatewayRequest.request_id == request_id))
+    req = db.scalar(
+        select(GatewayRequest).where(
+            GatewayRequest.request_id == request_id,
+            GatewayRequest.organization_id == auth.organization_id,
+        )
+    )
     if req is None:
         raise HTTPException(status_code=404, detail="Request not found.")
     ledger = db.scalars(
@@ -537,12 +550,15 @@ def get_request_detail(
 
 @router.get("/accounting/unresolved")
 def list_unresolved_accounting(
-    _auth: AuthContext = Depends(require_admin),
+    auth: AuthContext = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> dict:
     rows = db.scalars(
         select(BudgetReservation)
-        .where(BudgetReservation.status == "unresolved")
+        .where(
+            BudgetReservation.organization_id == auth.organization_id,
+            BudgetReservation.status == "unresolved",
+        )
         .order_by(BudgetReservation.created_at.desc())
     ).all()
     return {
@@ -568,6 +584,14 @@ def resolve_unresolved_entry(
     auth: AuthContext = Depends(require_admin_csrf),
     db: Session = Depends(get_db),
 ) -> dict:
+    existing_res = db.scalar(
+        select(BudgetReservation).where(
+            BudgetReservation.request_id == request_id,
+            BudgetReservation.organization_id == auth.organization_id,
+        )
+    )
+    if existing_res is None:
+        raise HTTPException(status_code=404, detail="Unresolved reservation not found.")
     try:
         res = resolve_unresolved_reservation(
             db,
@@ -605,12 +629,18 @@ def resolve_unresolved_entry(
 def list_audit_logs(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=30, ge=1, le=100),
-    _auth: AuthContext = Depends(require_admin),
+    auth: AuthContext = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> dict:
-    total = int(db.scalar(select(func.count(AuditEvent.id))) or 0)
+    total = int(
+        db.scalar(
+            select(func.count(AuditEvent.id)).where(AuditEvent.organization_id == auth.organization_id)
+        )
+        or 0
+    )
     rows = db.scalars(
         select(AuditEvent)
+        .where(AuditEvent.organization_id == auth.organization_id)
         .order_by(AuditEvent.created_at.desc())
         .offset((page - 1) * page_size)
         .limit(page_size)
@@ -637,11 +667,11 @@ def list_audit_logs(
 
 @router.get("/settings")
 def get_admin_settings(
-    _auth: AuthContext = Depends(require_admin),
+    auth: AuthContext = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> dict:
     settings = get_settings()
-    org = db.scalar(select(Organization).limit(1))
+    org = db.get(Organization, auth.organization_id) if auth.organization_id else None
     acct = (
         get_or_create_budget_account(db, "organization", org.id)
         if org
@@ -656,6 +686,8 @@ def get_admin_settings(
         "organization": {
             "id": org.id if org else None,
             "name": org.name if org else "QuotaForge Org",
+            "is_demo": org.is_demo if org else False,
+            "operating_mode": org.operating_mode if org else "simulated",
             "allocated_usd": micros_to_usd_str(acct.allocated_micros) if acct else "0.000000",
             "consumed_usd": micros_to_usd_str(acct.consumed_micros) if acct else "0.000000",
             "reserved_usd": micros_to_usd_str(acct.reserved_micros) if acct else "0.000000",
@@ -670,7 +702,7 @@ def adjust_org_budget(
     auth: AuthContext = Depends(require_admin_csrf),
     db: Session = Depends(get_db),
 ) -> dict:
-    org = db.scalar(select(Organization).limit(1))
+    org = db.get(Organization, auth.organization_id) if auth.organization_id else None
     if org is None:
         raise HTTPException(status_code=404, detail="Organization not found.")
     try:
@@ -708,10 +740,10 @@ def reset_demo_data(
     db: Session = Depends(get_db),
 ) -> dict:
     settings = get_settings()
-    if not settings.is_demo_mode:
+    if not settings.is_demo_mode or not (auth.organization and auth.organization.is_demo):
         raise HTTPException(
             status_code=403,
-            detail="Demo data reset is only permitted in DEMO mode.",
+            detail="Demo data reset is only permitted for the Demo Organization in DEMO mode.",
         )
     from app.database.seed import seed_demo_database
 

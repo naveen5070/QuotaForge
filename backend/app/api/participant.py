@@ -139,14 +139,16 @@ def participant_overview(
     ).all()
 
     settings = get_settings()
+    org = auth.organization
+    org_is_sim = settings.is_demo_mode or (org is not None and (org.is_demo or org.operating_mode == "simulated"))
     allowed_models = []
     for mid in program.allowed_models_json or []:
         m = db.scalar(select(ModelCatalog).where(ModelCatalog.model_id == mid, ModelCatalog.is_enabled == True))  # noqa: E712
         if m is None:
             continue
-        if settings.is_demo_mode and m.provider != "demo":
+        if org_is_sim and m.provider != "demo":
             continue
-        if not settings.is_demo_mode and m.provider == "demo":
+        if not org_is_sim and m.provider == "demo":
             continue
         allowed_models.append(
             {

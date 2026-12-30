@@ -16,9 +16,9 @@
 - [x] Phase 10: Delivery (Documentation, Release Readiness Report, GitHub-ready ZIP)
 
 ## Verification Summary
-- **Backend Pytest (SQLite WAL):** 21 passed (`test_postgres_integration.py` skipped when `TEST_DATABASE_URL` is unset)
-- **Frontend Vitest:** 3 passed (`tests/App.test.jsx`)
+- **Backend Pytest (SQLite WAL):** 25 passed (`test_postgres_integration.py` skipped when `TEST_DATABASE_URL` is unset; executed in CI PostgreSQL service)
+- **Frontend Vitest:** 4 passed (`tests/App.test.jsx`)
 - **Frontend Vite Build:** Succeeded (`dist/` bundle generated)
-- **Playwright E2E:** 1 passed across all Admin & Participant routes, 0 console/5xx errors, 9 screenshots captured
+- **Playwright E2E:** 2 passed (`verify_app.spec.mjs` + `verify_fresh_user.spec.mjs`) across Admin, Participant, Registration, Onboarding, Invitations, Password Recovery, and Cross-Org Isolation, 0 unexpected console/5xx errors
 - **Ruff Lint (`ruff check app tests`):** Passed with 0 errors
-- **PostgreSQL / Redis / Docker / Live Gemini:** Not executed on this host (no local PostgreSQL, Redis, Docker, or `GEMINI_API_KEY` configured; PostgreSQL + Redis integration configured in `.github/workflows/ci.yml` via `TEST_DATABASE_URL` and `REDIS_URL`)
+- **PostgreSQL / Redis / Docker / Live Gemini:** Not executed on this local Windows host (no local PostgreSQL, Redis, Docker, or `GEMINI_API_KEY` configured; PostgreSQL + Redis integration + Playwright E2E configured in `.github/workflows/ci.yml`)

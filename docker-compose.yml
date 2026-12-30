@@ -36,7 +36,17 @@ services:
       RATE_LIMIT_FAIL_MODE: ${RATE_LIMIT_FAIL_MODE:-fallback_memory}
       SESSION_SECRET_KEY: ${SESSION_SECRET_KEY:-demo-only-change-me-in-production-use-random-64-chars}
       API_KEY_PEPPER: ${API_KEY_PEPPER:-demo-only-api-key-pepper-change-in-production}
+      PROVIDER_ENCRYPTION_KEY: ${PROVIDER_ENCRYPTION_KEY:-demo-only-provider-encryption-key-change-in-production}
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      APP_BASE_URL: ${APP_BASE_URL:-http://localhost:3000}
+      ALLOW_SELF_REGISTRATION: ${ALLOW_SELF_REGISTRATION:-true}
+      ENABLE_DEV_EMAIL_INBOX: ${ENABLE_DEV_EMAIL_INBOX:-true}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM_EMAIL: ${SMTP_FROM_EMAIL:-noreply@quotaforge.local}
+      SMTP_USE_TLS: ${SMTP_USE_TLS:-true}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_TIMEOUT_SECONDS: ${GEMINI_TIMEOUT_SECONDS:-30}
       BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-admin@quotaforge.local}
