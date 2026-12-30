@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from decimal import Decimal
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -57,10 +57,20 @@ def analytics_overview(
     assert org_id is not None
     now = utcnow()
     if start_date:
-        start_dt = ensure_utc(datetime.fromisoformat(start_date)) or (now - timedelta(days=30))
+        try:
+            start_dt = ensure_utc(datetime.fromisoformat(start_date)) or (now - timedelta(days=30))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid start_date format. Use ISO date (YYYY-MM-DD).") from exc
     else:
         start_dt = now - timedelta(days=days or 30)
-    end_dt = ensure_utc(datetime.fromisoformat(end_date)) if end_date else now
+    if end_date:
+        try:
+            parsed_end = ensure_utc(datetime.fromisoformat(end_date))
+            end_dt = parsed_end if parsed_end is not None else now
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid end_date format. Use ISO date (YYYY-MM-DD).") from exc
+    else:
+        end_dt = now
 
     req_query = select(GatewayRequest).where(
         GatewayRequest.organization_id == org_id,
@@ -105,13 +115,24 @@ def analytics_overview(
     avg_latency_ms = int(sum(latencies) / len(latencies)) if latencies else 0
     p95_latency_ms = latencies[min(len(latencies) - 1, int(len(latencies) * 0.95))] if latencies else 0
 
-    # Organization & participant budget accounts
+    success_latencies = sorted(r.latency_ms for r in requests_rows if r.status == "success" and r.latency_ms > 0)
+    completed_avg_latency_ms = int(sum(success_latencies) / len(success_latencies)) if success_latencies else 0
+    completed_p95_latency_ms = (
+        success_latencies[min(len(success_latencies) - 1, int(len(success_latencies) * 0.95))]
+        if success_latencies
+        else 0
+    )
+    timeout_count = sum(1 for r in requests_rows if r.status in ("timeout", "unresolved"))
+
+    # Organization & participant budget accounts scoped to org's active pool
     org = db.get(Organization, org_id)
+    pool = "simulated" if (org is None or org.is_demo or org.operating_mode == "simulated") else "live"
     org_acct = (
         db.scalar(
             select(BudgetAccount).where(
                 BudgetAccount.scope_type == "organization",
                 BudgetAccount.scope_id == org.id,
+                BudgetAccount.pool == pool,
             )
         )
         if org
@@ -134,6 +155,7 @@ def analytics_overview(
                 select(func.coalesce(func.sum(BudgetAccount.allocated_micros), 0)).where(
                     BudgetAccount.scope_type == "participant",
                     BudgetAccount.scope_id.in_(p_ids) if p_ids else False,
+                    BudgetAccount.pool == pool,
                 )
             )
             or 0
@@ -197,15 +219,18 @@ def analytics_overview(
         for v in sorted(model_buckets.values(), key=lambda x: x["requests"], reverse=True)
     ]
 
-    # Chart 5: Budget consumption by program
-    programs = db.scalars(
-        select(Program).where(Program.organization_id == org_id).order_by(Program.id.asc())
-    ).all()
+    # Chart 5: Budget consumption by program (respects program_id filter and pool)
+    prog_q = select(Program).where(Program.organization_id == org_id).order_by(Program.id.asc())
+    if program_id is not None:
+        prog_q = prog_q.where(Program.id == program_id)
+    programs = db.scalars(prog_q).all()
     budget_consumption = []
     for prog in programs:
         pa = db.scalar(
             select(BudgetAccount).where(
-                BudgetAccount.scope_type == "program", BudgetAccount.scope_id == prog.id
+                BudgetAccount.scope_type == "program",
+                BudgetAccount.scope_id == prog.id,
+                BudgetAccount.pool == pool,
             )
         )
         if pa:
@@ -291,7 +316,7 @@ def analytics_overview(
                     "severity": "info",
                     "code": "program_expiring_soon",
                     "title": f"Program '{prog.name}' expires within 48 hours",
-                    "description": f"Scheduled end: {ends.isoformat()}",
+                    "description": f"Scheduled end: {ends.strftime('%b %d, %Y %H:%M UTC')}",
                 }
             )
 
@@ -301,6 +326,7 @@ def analytics_overview(
             select(BudgetAccount).where(
                 BudgetAccount.scope_type == "participant",
                 BudgetAccount.scope_id.in_(p_ids),
+                BudgetAccount.pool == pool,
                 BudgetAccount.allocated_micros > 0,
             )
         ).all()
@@ -321,6 +347,9 @@ def analytics_overview(
     return {
         "operating_mode": settings.operating_mode,
         "is_demo_mode": settings.is_demo_mode,
+        "organization_is_demo": bool(org.is_demo) if org else False,
+        "organization_operating_mode": org.operating_mode if org else "simulated",
+        "budget_pool": pool,
         "kpis": {
             "total_participants": total_participants,
             "active_participants": active_participants,
@@ -341,6 +370,11 @@ def analytics_overview(
             "budget_utilization_pct": utilization_pct,
             "avg_latency_ms": avg_latency_ms,
             "p95_latency_ms": p95_latency_ms,
+            "completed_avg_latency_ms": completed_avg_latency_ms,
+            "completed_p95_latency_ms": completed_p95_latency_ms,
+            "timeout_count": timeout_count,
+            "latency_sample_count": len(latencies),
+            "completed_latency_sample_count": len(success_latencies),
         },
         "charts": {
             "requests_over_time": time_series,
@@ -385,13 +419,19 @@ def simulate_hackathon_budget(
         Decimal(payload.avg_output_tokens) * Decimal(pricing.output_cost_per_million_micros)
     ) / Decimal("1000000000000")
     cost_per_request = input_cost_per_req + output_cost_per_req
+    if not pricing.is_verified or cost_per_request <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Pricing for '{payload.model_id}' is unverified ($0.00). "
+                "Configure verified model pricing before running a budget simulation."
+            ),
+        )
 
     total_requests = participants * reqs_per_p
     estimated_total_spend = cost_per_request * total_requests
     suggested_per_participant = total_budget / participants
-    supported_requests = (
-        int(total_budget / cost_per_request) if cost_per_request > 0 else 999_999_999
-    )
+    supported_requests = int(total_budget / cost_per_request)
     daily_burn = estimated_total_spend / days
     surplus_or_shortfall = total_budget - estimated_total_spend
 

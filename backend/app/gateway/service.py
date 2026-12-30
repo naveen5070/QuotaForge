@@ -35,6 +35,7 @@ from app.models import (
     ModelCatalog,
     ModelPricingVersion,
     Organization,
+    OrganizationModelOverride,
     ParticipantProfile,
     Program,
     ProviderCredential,
@@ -235,9 +236,16 @@ async def execute_gateway_chat(
         )
         _raise_gateway_error(status.HTTP_403_FORBIDDEN, code, msg, request_id)
 
-    # 8. Check model existence, operating mode separation, and permissions
+    # 8. Check model existence, org-scoped overrides, operating mode separation, and permissions
     model = db.scalar(select(ModelCatalog).where(ModelCatalog.model_id == payload.model))
-    if model is None or not model.is_enabled:
+    org_override = db.scalar(
+        select(OrganizationModelOverride).where(
+            OrganizationModelOverride.organization_id == participant.organization_id,
+            OrganizationModelOverride.model_id == payload.model,
+        )
+    )
+    eff_enabled = bool(model and model.is_enabled and (org_override is None or org_override.is_enabled is not False))
+    if model is None or not eff_enabled:
         _record_rejected_request(
             db,
             request_id=request_id,
@@ -245,7 +253,7 @@ async def execute_gateway_chat(
             program_id=program.id,
             participant_id=participant.id,
             api_key_id=api_key.id,
-            provider=settings.operating_mode,
+            provider="demo" if org_is_simulated else "gemini",
             model_id=payload.model,
             http_status=status.HTTP_400_BAD_REQUEST,
             error_code="model_not_found",
@@ -259,18 +267,18 @@ async def execute_gateway_chat(
             request_id,
         )
 
-    if (settings.is_demo_mode or org_is_simulated) and model.provider != "demo":
+    if org_is_simulated and model.provider != "demo":
         _raise_gateway_error(
             status.HTTP_400_BAD_REQUEST,
             "model_mode_mismatch",
             f"Model '{payload.model}' requires LIVE provider mode; this organization is in simulated mode.",
             request_id,
         )
-    if not settings.is_demo_mode and not org_is_simulated and model.provider == "demo":
+    if not org_is_simulated and model.provider == "demo":
         _raise_gateway_error(
             status.HTTP_400_BAD_REQUEST,
             "model_mode_mismatch",
-            f"Simulated model '{payload.model}' cannot be used in LIVE mode.",
+            f"Simulated model '{payload.model}' cannot be used by an organization in LIVE mode.",
             request_id,
         )
 
@@ -330,13 +338,54 @@ async def execute_gateway_chat(
             f"No active pricing version configured for '{model.model_id}'.",
             request_id,
         )
-    if not settings.is_demo_mode and not pricing.is_verified:
+    # Apply organization-specific pricing override without mutating global ModelPricingVersion
+    effective_pricing = pricing
+    if org_override is not None and (
+        org_override.input_cost_per_million_micros is not None
+        or org_override.output_cost_per_million_micros is not None
+    ):
+        effective_pricing = ModelPricingVersion(
+            id=pricing.id,
+            model_id=pricing.model_id,
+            version=pricing.version,
+            provider=pricing.provider,
+            input_cost_per_million_micros=(
+                org_override.input_cost_per_million_micros
+                if org_override.input_cost_per_million_micros is not None
+                else pricing.input_cost_per_million_micros
+            ),
+            output_cost_per_million_micros=(
+                org_override.output_cost_per_million_micros
+                if org_override.output_cost_per_million_micros is not None
+                else pricing.output_cost_per_million_micros
+            ),
+            cached_input_cost_per_million_micros=(
+                org_override.cached_input_cost_per_million_micros
+                if org_override.cached_input_cost_per_million_micros is not None
+                else pricing.cached_input_cost_per_million_micros
+            ),
+            reasoning_cost_per_million_micros=(
+                org_override.reasoning_cost_per_million_micros
+                if org_override.reasoning_cost_per_million_micros is not None
+                else pricing.reasoning_cost_per_million_micros
+            ),
+            currency=pricing.currency,
+            pricing_source=org_override.pricing_source or pricing.pricing_source,
+            is_verified=(
+                org_override.is_verified
+                if org_override.is_verified is not None
+                else pricing.is_verified
+            ),
+            is_active=True,
+        )
+    if not org_is_simulated and not effective_pricing.is_verified:
         _raise_gateway_error(
             status.HTTP_403_FORBIDDEN,
             "unverified_live_pricing",
             f"Live model '{model.model_id}' is disabled for strict monetary mode until pricing is verified.",
             request_id,
         )
+    budget_pool = "simulated" if org_is_simulated else "live"
 
     # 9. Enforce request size & token limits
     total_chars = sum(len(m.content) for m in payload.messages)
@@ -379,7 +428,7 @@ async def execute_gateway_chat(
             )
         )
         if existing_req is not None:
-            p_acct = get_or_create_budget_account(db, "participant", participant.id)
+            p_acct = get_or_create_budget_account(db, "participant", participant.id, pool=budget_pool)
             avail = available_micros(p_acct)
             return ChatCompletionResponse(
                 id=existing_req.request_id,
@@ -482,13 +531,48 @@ async def execute_gateway_chat(
         )
 
     try:
+        # QF-P1-12: Pre-flight live provider & credential checks BEFORE reserving budget
+        api_key_override: str | None = None
+        if model.provider == "gemini":
+            if org is None or org.is_demo:
+                _raise_gateway_error(
+                    status.HTTP_403_FORBIDDEN,
+                    "demo_org_live_blocked",
+                    "Demo organizations cannot invoke live providers.",
+                    request_id,
+                )
+            cred = db.scalar(
+                select(ProviderCredential).where(
+                    ProviderCredential.organization_id == org.id,
+                    ProviderCredential.provider == "gemini",
+                )
+            )
+            if cred is None and not settings.allow_host_gemini_key_fallback:
+                _raise_gateway_error(
+                    status.HTTP_503_SERVICE_UNAVAILABLE,
+                    "provider_not_configured",
+                    "Live Gemini provider credentials are not configured for this organization. "
+                    "Add a Gemini API key in Organization Settings.",
+                    request_id,
+                )
+            if cred is not None:
+                try:
+                    api_key_override = decrypt_provider_secret(cred.encrypted_api_key)
+                except Exception:
+                    _raise_gateway_error(
+                        status.HTTP_503_SERVICE_UNAVAILABLE,
+                        "provider_credential_error",
+                        "Stored provider credential could not be decrypted. Please re-save your Gemini API key in Settings.",
+                        request_id,
+                    )
+
         # 11 & 12. Estimate & reserve budget atomically BEFORE provider call
         # (also enforces program UTC daily cap transactionally under lock)
         reserve_micros = estimate_reservation_micros(
             estimated_input_tokens=est_input_tokens,
             max_output_tokens=payload.max_tokens,
             model=model,
-            pricing=pricing,
+            pricing=effective_pricing,
         )
         try:
             res_result = reserve_budget_atomic(
@@ -502,6 +586,7 @@ async def execute_gateway_chat(
                 amount_micros=reserve_micros,
                 model_id=model.model_id,
                 program_max_daily_cost_micros=program.max_daily_cost_micros,
+                pool=budget_pool,
             )
         except InsufficientBudgetError as exc:
             err_code = (
@@ -538,24 +623,6 @@ async def execute_gateway_chat(
             max_tokens=payload.max_tokens,
             temperature=payload.temperature,
         )
-
-        api_key_override: str | None = None
-        if model.provider == "gemini":
-            if org.is_demo:
-                _raise_gateway_error(
-                    status.HTTP_403_FORBIDDEN,
-                    "demo_org_live_blocked",
-                    "Demo organizations cannot invoke live providers.",
-                    request_id,
-                )
-            cred = db.scalar(
-                select(ProviderCredential).where(
-                    ProviderCredential.organization_id == org.id,
-                    ProviderCredential.provider == "gemini",
-                )
-            )
-            if cred is not None:
-                api_key_override = decrypt_provider_secret(cred.encrypted_api_key)
 
         try:
             if model.provider == "gemini":
@@ -646,12 +713,13 @@ async def execute_gateway_chat(
             )
 
         # 16-18. Reconcile usage & settle reservation
-        breakdown = calculate_actual_cost_micros(provider_resp.usage, pricing)
+        breakdown = calculate_actual_cost_micros(provider_resp.usage, effective_pricing)
         if breakdown is not None:
             actual_cost = breakdown.total_cost_micros
             if actual_cost > reserve_micros:
                 record_audit_event(
                     db,
+                    organization_id=participant.organization_id,
                     actor_user_id=participant.user_id,
                     actor_role="system",
                     action="accounting.overage_detected",
@@ -718,6 +786,7 @@ async def execute_gateway_chat(
             select(BudgetAccount).where(
                 BudgetAccount.scope_type == "participant",
                 BudgetAccount.scope_id == participant.id,
+                BudgetAccount.pool == budget_pool,
             )
         )
         rem_micros = available_micros(p_acct) if p_acct else 0

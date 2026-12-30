@@ -15,11 +15,10 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.accounting.ledger import allocate_or_adjust_budget, available_micros, get_or_create_budget_account
-from app.core.config import get_settings
 from app.core.time import ensure_utc, utcnow
 from app.database.session import get_db
 from app.gateway.service import micros_to_usd_str
-from app.models import ApiKey, GatewayRequest, OrganizationMembership, ParticipantProfile, Program, User
+from app.models import ApiKey, GatewayRequest, Organization, OrganizationMembership, ParticipantProfile, Program, User
 from app.security.deps import AuthContext, require_admin, require_admin_csrf
 from app.security.passwords import hash_password
 from app.security.redaction import sanitize_csv_cell
@@ -77,10 +76,17 @@ class CsvConfirmImportRequest(BaseModel):
     rows: list[CsvImportRow] = Field(min_length=1, max_length=1000)
 
 
+def _org_pool(db: Session, org_id: int | None) -> str:
+    org = db.get(Organization, org_id) if org_id else None
+    return "simulated" if (org is None or org.is_demo or org.operating_mode == "simulated") else "live"
+
+
 def _serialize_participant(db: Session, prof: ParticipantProfile) -> dict:
     user = db.get(User, prof.user_id)
     prog = db.get(Program, prof.program_id)
-    acct = get_or_create_budget_account(db, "participant", prof.id)
+    acct = get_or_create_budget_account(
+        db, "participant", prof.id, pool=_org_pool(db, prof.organization_id)
+    )
     avail = available_micros(acct)
     req_count = int(
         db.scalar(
@@ -175,8 +181,24 @@ def create_participant(
     db: Session = Depends(get_db),
 ) -> dict:
     email = payload.email.lower().strip()
+    # QF-P2-17: Scope conflict detection to the current organization; avoid cross-org email probing
+    existing_in_org = db.scalar(
+        select(ParticipantProfile)
+        .join(User, User.id == ParticipantProfile.user_id)
+        .where(
+            ParticipantProfile.organization_id == auth.organization_id,
+            User.email == email,
+        )
+    )
+    if existing_in_org is not None:
+        raise HTTPException(
+            status_code=409, detail="This email is already enrolled in your organization."
+        )
     if db.scalar(select(User).where(User.email == email)) is not None:
-        raise HTTPException(status_code=409, detail="A user with this email already exists.")
+        raise HTTPException(
+            status_code=409,
+            detail="Unable to directly create account for this email. Use the Invitations page to invite an existing QuotaForge user.",
+        )
 
     prog = db.get(Program, payload.program_id)
     if prog is None or prog.organization_id != auth.organization_id:
@@ -214,6 +236,7 @@ def create_participant(
     db.flush()
 
     budget_micros = _usd_to_micros(payload.budget_usd)
+    pool = _org_pool(db, prog.organization_id)
     allocate_or_adjust_budget(
         db,
         scope_type="participant",
@@ -222,12 +245,14 @@ def create_participant(
         description=f"Initial allocation for {email}",
         actor_user_id=auth.user.id,
         entry_type="allocation",
+        pool=pool,
     )
 
     initial_key_plain = None
     if payload.generate_initial_key:
-        settings = get_settings()
-        gen = generate_api_key(settings.operating_mode)
+        org = db.get(Organization, prog.organization_id)
+        key_mode = "live" if (org and not org.is_demo and org.operating_mode == "live") else "demo"
+        gen = generate_api_key(key_mode)
         db.add(
             ApiKey(
                 participant_id=prof.id,
@@ -244,6 +269,7 @@ def create_participant(
 
     record_audit_event(
         db,
+        organization_id=auth.organization_id,
         actor_user_id=auth.user.id,
         actor_role="admin",
         action="participant.create",
@@ -303,7 +329,14 @@ async def preview_csv_import(
         programs_by_key[p.name.lower()] = p
         programs_by_key[p.slug.lower()] = p
 
-    existing_emails = {e.lower() for e in db.scalars(select(User.email)).all()}
+    existing_emails = {
+        e.lower()
+        for e in db.scalars(
+            select(User.email)
+            .join(ParticipantProfile, ParticipantProfile.user_id == User.id)
+            .where(ParticipantProfile.organization_id == auth.organization_id)
+        ).all()
+    }
     seen_emails: set[str] = set()
     preview_rows = []
     valid_count = 0
@@ -443,11 +476,13 @@ def confirm_csv_import(
             description=f"CSV bulk import allocation for {email}",
             actor_user_id=auth.user.id,
             entry_type="allocation",
+            pool=_org_pool(db, prog.organization_id),
         )
         imported += 1
 
     record_audit_event(
         db,
+        organization_id=auth.organization_id,
         actor_user_id=auth.user.id,
         actor_role="admin",
         action="participant.csv_import",
@@ -572,6 +607,7 @@ def update_participant(
 
     record_audit_event(
         db,
+        organization_id=auth.organization_id,
         actor_user_id=auth.user.id,
         actor_role="admin",
         action="participant.update",
@@ -601,12 +637,14 @@ def adjust_participant_budget(
             description=payload.reason.strip(),
             actor_user_id=auth.user.id,
             entry_type="adjustment",
+            pool=_org_pool(db, prof.organization_id),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     record_audit_event(
         db,
+        organization_id=auth.organization_id,
         actor_user_id=auth.user.id,
         actor_role="admin",
         action="participant.budget_adjust",
@@ -677,6 +715,7 @@ def revoke_participant(
 
     record_audit_event(
         db,
+        organization_id=auth.organization_id,
         actor_user_id=auth.user.id,
         actor_role="admin",
         action="participant.revoke",

@@ -32,6 +32,9 @@ def _extract_token_from_url(url: str) -> str:
 
 
 def _make_empty_client(tmp_path: Path, name: str = "empty.db") -> tuple[SyncASGIClient, sessionmaker]:
+    os.environ["ENABLE_DEV_EMAIL_INBOX"] = "true"
+    os.environ["DEV_INBOX_ALLOW_UNAUTH"] = "true"
+    get_settings.cache_clear()
     db_file = tmp_path / name
     engine = create_engine(f"sqlite:///{db_file}", connect_args={"check_same_thread": False}, future=True)
     event.listen(engine, "connect", _configure_sqlite_pragma)
@@ -275,6 +278,7 @@ def test_cross_organization_isolation_and_encrypted_provider_credentials(tmp_pat
                 "tpm_limit": 60000,
                 "max_output_tokens": 512,
                 "max_daily_cost_usd": 10.0,
+                "auto_fund_simulated": True,
             },
         )
         assert prog_a.status_code in (200, 201)
@@ -361,6 +365,7 @@ def test_invitation_acceptance_gateway_request_and_isolation(tmp_path: Path):
                 "tpm_limit": 60000,
                 "max_output_tokens": 512,
                 "max_daily_cost_usd": 10.0,
+                "auto_fund_simulated": True,
             },
         )
         assert prog.status_code in (200, 201)

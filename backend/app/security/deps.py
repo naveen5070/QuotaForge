@@ -65,23 +65,42 @@ def get_auth_context(
             detail={"code": "account_inactive", "message": "Account is inactive."},
         )
 
-    participant = None
-    if user.role == "participant":
-        participant = db.scalar(
-            select(ParticipantProfile).where(ParticipantProfile.user_id == user.id)
+    membership = None
+    if session.active_organization_id is not None:
+        membership = db.scalar(
+            select(OrganizationMembership).where(
+                OrganizationMembership.user_id == user.id,
+                OrganizationMembership.organization_id == session.active_organization_id,
+                OrganizationMembership.is_active == True,  # noqa: E712
+            )
         )
-
-    membership = db.scalar(
-        select(OrganizationMembership)
-        .where(
-            OrganizationMembership.user_id == user.id,
-            OrganizationMembership.is_active == True,  # noqa: E712
+    if membership is None:
+        membership = db.scalar(
+            select(OrganizationMembership)
+            .where(
+                OrganizationMembership.user_id == user.id,
+                OrganizationMembership.is_active == True,  # noqa: E712
+            )
+            .order_by(OrganizationMembership.id.asc())
         )
-        .order_by(OrganizationMembership.id.asc())
-    )
     org = db.get(Organization, membership.organization_id) if membership else None
-    if org is None and participant is not None:
-        org = db.get(Organization, participant.organization_id)
+
+    participant = None
+    if org is not None:
+        participant = db.scalar(
+            select(ParticipantProfile).where(
+                ParticipantProfile.user_id == user.id,
+                ParticipantProfile.organization_id == org.id,
+            )
+        )
+    if participant is None and user.role == "participant":
+        participant = db.scalar(
+            select(ParticipantProfile)
+            .where(ParticipantProfile.user_id == user.id)
+            .order_by(ParticipantProfile.id.asc())
+        )
+        if org is None and participant is not None:
+            org = db.get(Organization, participant.organization_id)
 
     org_id = org.id if org else None
     request.state.auth_user_id = user.id
@@ -112,10 +131,9 @@ def require_csrf(
 
 
 def require_admin(auth: AuthContext = Depends(get_auth_context)) -> AuthContext:
-    """Require organization owner or administrator membership."""
+    """Require organization owner or administrator membership in active organization."""
     if (
-        auth.user.role != "admin"
-        or auth.organization_id is None
+        auth.organization_id is None
         or auth.membership is None
         or auth.membership.role not in ("owner", "admin")
     ):
@@ -132,12 +150,8 @@ def require_admin_csrf(auth: AuthContext = Depends(require_csrf)) -> AuthContext
 
 
 def require_participant(auth: AuthContext = Depends(get_auth_context)) -> AuthContext:
-    """Require participant role with an active profile and organization."""
-    if (
-        auth.user.role != "participant"
-        or auth.participant is None
-        or auth.organization_id is None
-    ):
+    """Require participant profile in the active organization."""
+    if auth.participant is None or auth.organization_id is None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={"code": "forbidden", "message": "Participant profile required."},

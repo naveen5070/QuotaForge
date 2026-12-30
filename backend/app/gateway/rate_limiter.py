@@ -127,6 +127,28 @@ return 1
 """
 
 
+_LUA_MULTI_WINDOW_SCRIPT = """
+local count = #KEYS
+local ttl = tonumber(ARGV[1])
+for i = 1, count do
+    local weight = tonumber(ARGV[1 + (i - 1) * 2 + 1])
+    local limit = tonumber(ARGV[1 + (i - 1) * 2 + 2])
+    local current = tonumber(redis.call('GET', KEYS[i]) or '0')
+    if current + weight > limit then
+        return i
+    end
+end
+for i = 1, count do
+    local weight = tonumber(ARGV[1 + (i - 1) * 2 + 1])
+    local next_val = redis.call('INCRBY', KEYS[i], weight)
+    if next_val == weight then
+        redis.call('EXPIRE', KEYS[i], ttl)
+    end
+end
+return 0
+"""
+
+
 class RateLimiterService:
     """Facade selecting Redis when configured/available, or safe fallback."""
 
@@ -139,20 +161,25 @@ class RateLimiterService:
             _MEMORY_LIMITER.check_and_consume(checks)
             return
 
+        if not checks:
+            return
         now = time.time()
         bucket = int(now // 60)
         retry_after = max(1, 60 - int(now % 60))
         try:
-            script = client.register_script(_LUA_WINDOW_SCRIPT)
+            script = client.register_script(_LUA_MULTI_WINDOW_SCRIPT)
+            redis_keys = [f"qf:rl:{chk.key}:{bucket}" for chk in checks]
+            args: list[int] = [65]
             for chk in checks:
-                redis_key = f"qf:rl:{chk.key}:{bucket}"
-                allowed = script(keys=[redis_key], args=[chk.weight, chk.limit, 65])
-                if int(allowed) != 1:
-                    raise RateLimitExceededError(
-                        chk.limit_type,
-                        retry_after,
-                        f"Rate limit exceeded ({chk.limit_type}: max {chk.limit}/min).",
-                    )
+                args.extend([chk.weight, chk.limit])
+            failed_idx = int(script(keys=redis_keys, args=args))
+            if failed_idx > 0:
+                failed = checks[failed_idx - 1]
+                raise RateLimitExceededError(
+                    failed.limit_type,
+                    retry_after,
+                    f"Rate limit exceeded ({failed.limit_type}: max {failed.limit}/min).",
+                )
         except RateLimitExceededError:
             raise
         except Exception:
@@ -161,9 +188,38 @@ class RateLimiterService:
             _MEMORY_LIMITER.check_and_consume(checks)
 
     def acquire_concurrency(self, key: str, limit: int = 8) -> None:
+        client = _get_redis_client()
+        if client is not None:
+            redis_key = f"qf:conc:{key}"
+            try:
+                cur = int(client.incr(redis_key))
+                if cur == 1:
+                    client.expire(redis_key, 120)
+                if cur > limit:
+                    client.decr(redis_key)
+                    raise RateLimitExceededError(
+                        "concurrency",
+                        2,
+                        f"Maximum concurrent requests ({limit}) reached.",
+                    )
+                return
+            except RateLimitExceededError:
+                raise
+            except Exception:
+                pass
         _MEMORY_LIMITER.acquire_concurrency(key, limit)
 
     def release_concurrency(self, key: str) -> None:
+        client = _get_redis_client()
+        if client is not None:
+            redis_key = f"qf:conc:{key}"
+            try:
+                val = int(client.decr(redis_key))
+                if val <= 0:
+                    client.delete(redis_key)
+                return
+            except Exception:
+                pass
         _MEMORY_LIMITER.release_concurrency(key)
 
     def reset_memory(self) -> None:

@@ -35,17 +35,20 @@ def get_or_create_budget_account(
     scope_type: str,
     scope_id: int,
     initial_allocated_micros: int = 0,
+    pool: str = "simulated",
 ) -> BudgetAccount:
     acct = db.scalar(
         select(BudgetAccount).where(
             BudgetAccount.scope_type == scope_type,
             BudgetAccount.scope_id == scope_id,
+            BudgetAccount.pool == pool,
         )
     )
     if acct is None:
         acct = BudgetAccount(
             scope_type=scope_type,
             scope_id=scope_id,
+            pool=pool,
             allocated_micros=initial_allocated_micros,
             consumed_micros=0,
             reserved_micros=0,
@@ -68,15 +71,17 @@ def allocate_or_adjust_budget(
     description: str,
     actor_user_id: int | None,
     entry_type: str = "adjustment",
+    pool: str = "simulated",
 ) -> BudgetAccount:
     """Atomically adjust a budget account's allocated_micros and record a ledger entry."""
-    get_or_create_budget_account(db, scope_type, scope_id, 0)
+    get_or_create_budget_account(db, scope_type, scope_id, 0, pool=pool)
     now = utcnow()
     res = db.execute(
         update(BudgetAccount)
         .where(
             BudgetAccount.scope_type == scope_type,
             BudgetAccount.scope_id == scope_id,
+            BudgetAccount.pool == pool,
             (BudgetAccount.allocated_micros + delta_micros) >= 0,
         )
         .values(
@@ -91,6 +96,7 @@ def allocate_or_adjust_budget(
         select(BudgetAccount).where(
             BudgetAccount.scope_type == scope_type,
             BudgetAccount.scope_id == scope_id,
+            BudgetAccount.pool == pool,
         )
     )
     assert acct is not None
@@ -99,6 +105,7 @@ def allocate_or_adjust_budget(
             entry_type=entry_type,
             scope_type=scope_type,
             scope_id=scope_id,
+            pool=pool,
             amount_micros=delta_micros,
             balance_after_micros=available_micros(acct),
             description=description,
@@ -120,6 +127,7 @@ def reserve_budget_atomic(
     amount_micros: int,
     model_id: str,
     program_max_daily_cost_micros: int | None = None,
+    pool: str = "simulated",
 ) -> ReservationResult:
     """Atomically reserve funds across organization, program, and participant accounts.
 
@@ -150,6 +158,7 @@ def reserve_budget_atomic(
             .where(
                 BudgetAccount.scope_type == scope_type,
                 BudgetAccount.scope_id == scope_id,
+                BudgetAccount.pool == pool,
                 (BudgetAccount.allocated_micros - BudgetAccount.consumed_micros - BudgetAccount.reserved_micros)
                 >= amount_micros,
             )
@@ -163,7 +172,7 @@ def reserve_budget_atomic(
             db.rollback()
             raise InsufficientBudgetError(
                 scope_type,
-                f"Insufficient available {scope_type} budget for this request.",
+                f"Insufficient available {scope_type} ({pool}) budget for this request.",
             )
 
     # Enforce UTC daily program cap while holding the program BudgetAccount row lock
@@ -173,6 +182,7 @@ def reserve_budget_atomic(
             db.scalar(
                 select(func.coalesce(func.sum(BudgetReservation.settled_micros), 0)).where(
                     BudgetReservation.program_id == program_id,
+                    BudgetReservation.pool == pool,
                     BudgetReservation.created_at >= day_start,
                     BudgetReservation.status == "settled",
                 )
@@ -183,6 +193,7 @@ def reserve_budget_atomic(
             db.scalar(
                 select(func.coalesce(func.sum(BudgetReservation.reserved_micros), 0)).where(
                     BudgetReservation.program_id == program_id,
+                    BudgetReservation.pool == pool,
                     BudgetReservation.created_at >= day_start,
                     BudgetReservation.status.in_(["reserved", "unresolved"]),
                 )
@@ -203,6 +214,7 @@ def reserve_budget_atomic(
         program_id=program_id,
         participant_id=participant_id,
         pricing_version_id=pricing_version_id,
+        pool=pool,
         reserved_micros=amount_micros,
         settled_micros=0,
         status="reserved",
@@ -215,6 +227,7 @@ def reserve_budget_atomic(
             select(BudgetAccount).where(
                 BudgetAccount.scope_type == scope_type,
                 BudgetAccount.scope_id == scope_id,
+                BudgetAccount.pool == pool,
             )
         )
         assert acct is not None
@@ -223,6 +236,7 @@ def reserve_budget_atomic(
                 entry_type="reservation",
                 scope_type=scope_type,
                 scope_id=scope_id,
+                pool=pool,
                 amount_micros=-amount_micros,
                 balance_after_micros=available_micros(acct),
                 request_id=request_id,
@@ -259,12 +273,14 @@ def _apply_atomic_settlement_to_accounts(
         ("program", reservation.program_id),
         ("participant", reservation.participant_id),
     ]
+    pool = reservation.pool or "simulated"
     for scope_type, scope_id in scopes:
         db.execute(
             update(BudgetAccount)
             .where(
                 BudgetAccount.scope_type == scope_type,
                 BudgetAccount.scope_id == scope_id,
+                BudgetAccount.pool == pool,
             )
             .values(
                 reserved_micros=case(
@@ -279,6 +295,7 @@ def _apply_atomic_settlement_to_accounts(
             select(BudgetAccount).where(
                 BudgetAccount.scope_type == scope_type,
                 BudgetAccount.scope_id == scope_id,
+                BudgetAccount.pool == pool,
             )
         )
         if acct is None:
@@ -294,6 +311,7 @@ def _apply_atomic_settlement_to_accounts(
                     entry_type="settlement",
                     scope_type=scope_type,
                     scope_id=scope_id,
+                    pool=pool,
                     amount_micros=-final_cost,
                     balance_after_micros=avail,
                     request_id=reservation.request_id,
@@ -310,6 +328,7 @@ def _apply_atomic_settlement_to_accounts(
                         entry_type="release",
                         scope_type=scope_type,
                         scope_id=scope_id,
+                        pool=pool,
                         amount_micros=unused,
                         balance_after_micros=avail,
                         request_id=reservation.request_id,
@@ -326,6 +345,7 @@ def _apply_atomic_settlement_to_accounts(
                     entry_type="release",
                     scope_type=scope_type,
                     scope_id=scope_id,
+                    pool=pool,
                     amount_micros=reserved,
                     balance_after_micros=avail,
                     request_id=reservation.request_id,
@@ -451,10 +471,12 @@ def mark_reservation_unresolved(
         db.rollback()
         return reservation
 
+    pool = reservation.pool or "simulated"
     acct = db.scalar(
         select(BudgetAccount).where(
             BudgetAccount.scope_type == "participant",
             BudgetAccount.scope_id == reservation.participant_id,
+            BudgetAccount.pool == pool,
         )
     )
     bal = available_micros(acct) if acct else 0
@@ -463,6 +485,7 @@ def mark_reservation_unresolved(
             entry_type="unresolved_hold",
             scope_type="participant",
             scope_id=reservation.participant_id,
+            pool=pool,
             amount_micros=0,
             balance_after_micros=bal,
             request_id=request_id,

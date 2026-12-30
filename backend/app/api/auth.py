@@ -37,31 +37,73 @@ class DemoLoginRequest(BaseModel):
     role: str
 
 
-def build_user_payload(db: Session, *, user: User, csrf_token: str) -> dict:
+class SwitchOrganizationRequest(BaseModel):
+    organization_id: int = Field(ge=1)
+
+
+def build_user_payload(
+    db: Session,
+    *,
+    user: User,
+    csrf_token: str,
+    active_organization_id: int | None = None,
+) -> dict:
     settings = get_settings()
-    membership = db.scalar(
+    all_memberships = db.scalars(
         select(OrganizationMembership)
         .where(
             OrganizationMembership.user_id == user.id,
             OrganizationMembership.is_active == True,  # noqa: E712
         )
         .order_by(OrganizationMembership.id.asc())
-    )
+    ).all()
+    membership = None
+    if active_organization_id is not None:
+        membership = next(
+            (m for m in all_memberships if m.organization_id == active_organization_id), None
+        )
+    if membership is None and all_memberships:
+        membership = all_memberships[0]
     org = db.get(Organization, membership.organization_id) if membership else None
 
+    effective_role = (
+        "admin"
+        if (membership and membership.role in ("owner", "admin"))
+        else ("participant" if membership else user.role)
+    )
+
     participant_info = None
-    if user.role == "participant":
-        prof = db.scalar(select(ParticipantProfile).where(ParticipantProfile.user_id == user.id))
+    if org is not None:
+        prof = db.scalar(
+            select(ParticipantProfile).where(
+                ParticipantProfile.user_id == user.id,
+                ParticipantProfile.organization_id == org.id,
+            )
+        )
         if prof:
             prog = db.get(Program, prof.program_id)
-            if org is None:
-                org = db.get(Organization, prof.organization_id)
             participant_info = {
                 "participant_id": prof.id,
                 "program_id": prof.program_id,
                 "program_name": prog.name if prog else "",
                 "status": prof.status,
             }
+
+    memberships_list = []
+    for m in all_memberships:
+        m_org = db.get(Organization, m.organization_id)
+        if m_org is None:
+            continue
+        memberships_list.append(
+            {
+                "organization_id": m_org.id,
+                "name": m_org.name,
+                "slug": m_org.slug,
+                "is_demo": m_org.is_demo,
+                "operating_mode": m_org.operating_mode,
+                "role": m.role,
+            }
+        )
 
     org_info = None
     if org is not None:
@@ -76,7 +118,7 @@ def build_user_payload(db: Session, *, user: User, csrf_token: str) -> dict:
             "timezone": org.timezone,
             "onboarding_step": org.onboarding_step,
             "onboarding_completed": org.onboarding_completed_at is not None,
-            "membership_role": membership.role if membership else user.role,
+            "membership_role": membership.role if membership else effective_role,
         }
 
     return {
@@ -84,11 +126,13 @@ def build_user_payload(db: Session, *, user: User, csrf_token: str) -> dict:
             "id": user.id,
             "email": user.email,
             "name": user.name,
-            "role": user.role,
+            "role": effective_role,
+            "is_platform_admin": bool(user.is_platform_admin),
             "email_verified": user.email_verified,
             "notification_prefs": user.notification_prefs_json,
             "participant": participant_info,
             "organization": org_info,
+            "memberships": memberships_list,
         },
         "csrf_token": csrf_token,
         "operating_mode": settings.operating_mode,
@@ -105,21 +149,35 @@ def create_session_response(
     request: Request,
     response: Response,
     login_method: str,
+    active_organization_id: int | None = None,
 ) -> dict:
     settings = get_settings()
     raw_token, token_hash, csrf_token = generate_session_tokens()
     expires_at = utcnow() + timedelta(hours=settings.session_ttl_hours)
 
-    membership = db.scalar(
-        select(OrganizationMembership).where(
-            OrganizationMembership.user_id == user.id,
-            OrganizationMembership.is_active == True,  # noqa: E712
+    membership = None
+    if active_organization_id is not None:
+        membership = db.scalar(
+            select(OrganizationMembership).where(
+                OrganizationMembership.user_id == user.id,
+                OrganizationMembership.organization_id == active_organization_id,
+                OrganizationMembership.is_active == True,  # noqa: E712
+            )
         )
-    )
+    if membership is None:
+        membership = db.scalar(
+            select(OrganizationMembership)
+            .where(
+                OrganizationMembership.user_id == user.id,
+                OrganizationMembership.is_active == True,  # noqa: E712
+            )
+            .order_by(OrganizationMembership.id.asc())
+        )
     org_id = membership.organization_id if membership else None
 
     session = UserSession(
         user_id=user.id,
+        active_organization_id=org_id,
         token_hash=token_hash,
         csrf_token=csrf_token,
         expires_at=expires_at,
@@ -131,7 +189,7 @@ def create_session_response(
         db,
         organization_id=org_id,
         actor_user_id=user.id,
-        actor_role=user.role,
+        actor_role=membership.role if membership else user.role,
         action="auth.login",
         target_type="user",
         target_id=user.id,
@@ -150,7 +208,9 @@ def create_session_response(
         path="/",
     )
 
-    return build_user_payload(db, user=user, csrf_token=csrf_token)
+    return build_user_payload(
+        db, user=user, csrf_token=csrf_token, active_organization_id=org_id
+    )
 
 
 @router.post("/login")
@@ -254,12 +314,55 @@ def logout(
     return {"status": "logged_out"}
 
 
+@router.post("/switch-organization")
+def switch_organization(
+    payload: SwitchOrganizationRequest,
+    auth: AuthContext = Depends(require_csrf),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Switch the authenticated session's active organization to another authorized membership."""
+    membership = db.scalar(
+        select(OrganizationMembership).where(
+            OrganizationMembership.user_id == auth.user.id,
+            OrganizationMembership.organization_id == payload.organization_id,
+            OrganizationMembership.is_active == True,  # noqa: E712
+        )
+    )
+    if membership is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You are not an active member of that organization.",
+        )
+    auth.session.active_organization_id = membership.organization_id
+    record_audit_event(
+        db,
+        organization_id=membership.organization_id,
+        actor_user_id=auth.user.id,
+        actor_role=membership.role,
+        action="auth.switch_organization",
+        target_type="organization",
+        target_id=membership.organization_id,
+    )
+    db.commit()
+    return build_user_payload(
+        db,
+        user=auth.user,
+        csrf_token=auth.session.csrf_token,
+        active_organization_id=membership.organization_id,
+    )
+
+
 @router.get("/me")
 def me(
     auth: AuthContext = Depends(get_auth_context),
     db: Session = Depends(get_db),
 ) -> dict:
-    return build_user_payload(db, user=auth.user, csrf_token=auth.session.csrf_token)
+    return build_user_payload(
+        db,
+        user=auth.user,
+        csrf_token=auth.session.csrf_token,
+        active_organization_id=auth.organization_id,
+    )
 
 
 @router.get("/session")
@@ -280,7 +383,12 @@ def get_session_status(
         ):
             user = db.get(User, session.user_id)
             if user is not None and user.is_active:
-                payload = build_user_payload(db, user=user, csrf_token=session.csrf_token)
+                payload = build_user_payload(
+                    db,
+                    user=user,
+                    csrf_token=session.csrf_token,
+                    active_organization_id=session.active_organization_id,
+                )
                 payload["authenticated"] = True
                 return payload
 

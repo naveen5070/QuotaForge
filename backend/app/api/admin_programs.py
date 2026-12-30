@@ -46,6 +46,7 @@ class CreateProgramRequest(BaseModel):
     tpm_limit: int = Field(default=60000, ge=100, le=10_000_000)
     max_output_tokens: int = Field(default=1024, ge=16, le=32768)
     max_daily_cost_usd: float | None = Field(default=None, ge=0)
+    auto_fund_simulated: bool = False
 
 
 class UpdateProgramRequest(BaseModel):
@@ -62,7 +63,9 @@ class UpdateProgramRequest(BaseModel):
 
 
 class BulkCreditsRequest(BaseModel):
-    action: str = Field(pattern="^(allocate_equal|adjust_selected|pause_all_keys|extend_expiry)$")
+    action: str = Field(
+        pattern="^(allocate_equal|adjust_selected|pause_all_keys|resume_all_keys|extend_expiry)$"
+    )
     preview: bool = True
     amount_usd: float | None = None
     participant_ids: list[int] | None = None
@@ -171,18 +174,26 @@ def create_program(
     db.add(prog)
     db.flush()
 
+    org = db.get(Organization, org_id)
+    pool = "simulated" if (org is None or org.is_demo or org.operating_mode == "simulated") else "live"
     allocate_or_adjust_budget(
         db,
         scope_type="program",
         scope_id=prog.id,
         delta_micros=total_micros,
-        description=f"Initial allocation for program '{prog.name}'",
+        description=f"Initial allocation for program '{prog.name}' ({pool})",
         actor_user_id=auth.user.id,
         entry_type="allocation",
+        pool=pool,
     )
-    org = db.get(Organization, org_id)
-    if org is not None and not org.is_demo and org.operating_mode == "simulated":
-        org_acct = get_or_create_budget_account(db, "organization", org.id, 0)
+    # QF-P1-14: Never silently mint organization balance. Only fund simulated pool when explicitly requested.
+    if (
+        payload.auto_fund_simulated
+        and org is not None
+        and not org.is_demo
+        and org.operating_mode == "simulated"
+    ):
+        org_acct = get_or_create_budget_account(db, "organization", org.id, 0, pool="simulated")
         if available_micros(org_acct) < total_micros:
             topup = total_micros - available_micros(org_acct)
             allocate_or_adjust_budget(
@@ -190,9 +201,10 @@ def create_program(
                 scope_type="organization",
                 scope_id=org.id,
                 delta_micros=topup,
-                description=f"Simulated organization budget for program '{prog.name}'",
+                description=f"Explicit simulated test-credit funding for program '{prog.name}'",
                 actor_user_id=auth.user.id,
                 entry_type="allocation",
+                pool="simulated",
             )
     record_audit_event(
         db,
@@ -257,8 +269,10 @@ def update_program(
         prog.max_daily_cost_micros = _usd_to_micros(payload.max_daily_cost_usd)
 
     if payload.total_budget_usd is not None:
+        org = db.get(Organization, prog.organization_id)
+        pool = "simulated" if (org is None or org.is_demo or org.operating_mode == "simulated") else "live"
         new_total = _usd_to_micros(payload.total_budget_usd)
-        acct = get_or_create_budget_account(db, "program", prog.id)
+        acct = get_or_create_budget_account(db, "program", prog.id, pool=pool)
         delta = new_total - acct.allocated_micros
         if delta != 0:
             allocate_or_adjust_budget(
@@ -269,11 +283,13 @@ def update_program(
                 description=f"Program budget updated to ${payload.total_budget_usd:.2f}",
                 actor_user_id=auth.user.id,
                 entry_type="adjustment",
+                pool=pool,
             )
         prog.total_budget_micros = new_total
 
     record_audit_event(
         db,
+        organization_id=auth.organization_id,
         actor_user_id=auth.user.id,
         actor_role="admin",
         action="program.update",
@@ -352,6 +368,8 @@ def bulk_credit_management(
             "extend_days": payload.extend_days,
         }
 
+    org = db.get(Organization, prog.organization_id)
+    pool = "simulated" if (org is None or org.is_demo or org.operating_mode == "simulated") else "live"
     affected = 0
     if payload.action in ("allocate_equal", "adjust_selected"):
         if payload.amount_usd is None:
@@ -367,6 +385,7 @@ def bulk_credit_management(
                     description=f"Bulk program adjustment ({payload.action})",
                     actor_user_id=auth.user.id,
                     entry_type="adjustment",
+                    pool=pool,
                 )
                 affected += 1
             except ValueError:
@@ -375,10 +394,15 @@ def bulk_credit_management(
         keys = db.scalars(
             select(ApiKey).where(ApiKey.program_id == prog.id, ApiKey.status == "active")
         ).all()
-        now = utcnow()
         for k in keys:
-            k.status = "revoked"
-            k.revoked_at = now
+            k.status = "paused"
+            affected += 1
+    elif payload.action == "resume_all_keys":
+        keys = db.scalars(
+            select(ApiKey).where(ApiKey.program_id == prog.id, ApiKey.status == "paused")
+        ).all()
+        for k in keys:
+            k.status = "active"
             affected += 1
     elif payload.action == "extend_expiry":
         days = payload.extend_days or 7
@@ -390,6 +414,7 @@ def bulk_credit_management(
 
     record_audit_event(
         db,
+        organization_id=auth.organization_id,
         actor_user_id=auth.user.id,
         actor_role="admin",
         action=f"program.bulk_{payload.action}",

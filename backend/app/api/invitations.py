@@ -178,7 +178,7 @@ def create_invitation(
     )
     db.commit()
     db.refresh(inv)
-    return {
+    result = {
         "id": inv.id,
         "email": inv.email,
         "program_id": inv.program_id,
@@ -186,6 +186,10 @@ def create_invitation(
         "status": inv.status,
         "expires_at": inv.expires_at.isoformat(),
     }
+    if settings.dev_inbox_allowed or org.is_demo or not settings.smtp_host:
+        # Surface one-time copyable link in local/demo/no-SMTP setups (never logged)
+        result["accept_url"] = invite_url
+    return result
 
 
 @router.post("/api/admin/invitations/{invitation_id}/resend")
@@ -355,8 +359,15 @@ def accept_invitation(
             )
         )
 
-    prof = db.scalar(select(ParticipantProfile).where(ParticipantProfile.user_id == user.id))
+    prof = db.scalar(
+        select(ParticipantProfile).where(
+            ParticipantProfile.user_id == user.id,
+            ParticipantProfile.organization_id == inv.organization_id,
+        )
+    )
     if prof is None:
+        org_obj = db.get(Organization, inv.organization_id)
+        pool = "simulated" if (org_obj is None or org_obj.is_demo or org_obj.operating_mode == "simulated") else "live"
         prof = ParticipantProfile(
             user_id=user.id,
             organization_id=inv.organization_id,
@@ -374,6 +385,7 @@ def accept_invitation(
             description=f"Invitation allocation for {inv.email}",
             actor_user_id=inv.invited_by_user_id,
             entry_type="allocation",
+            pool=pool,
         )
 
     record_audit_event(
@@ -389,5 +401,10 @@ def accept_invitation(
     db.commit()
 
     return create_session_response(
-        db, user=user, request=request, response=response, login_method="invitation_accept"
+        db,
+        user=user,
+        request=request,
+        response=response,
+        login_method="invitation_accept",
+        active_organization_id=inv.organization_id,
     )

@@ -10,7 +10,7 @@ from app.accounting.ledger import available_micros, get_or_create_budget_account
 from app.core.time import ensure_utc, utcnow
 from app.database.session import get_db
 from app.gateway.service import execute_gateway_chat, micros_to_usd_str
-from app.models import ApiKey, GatewayRequest, ModelCatalog, Organization, ParticipantProfile, Program
+from app.models import ApiKey, GatewayRequest, ModelCatalog, Organization, OrganizationModelOverride, ParticipantProfile, Program
 from app.schemas.gateway import ChatCompletionRequest, ChatCompletionResponse
 from app.security.tokens import hash_api_key
 
@@ -38,9 +38,11 @@ def _resolve_active_key_context(
     api_key = db.scalar(select(ApiKey).where(ApiKey.key_hash == hash_api_key(raw_key)))
     now = utcnow()
     if api_key is None or api_key.status != "active":
+        code = "api_key_paused" if (api_key and api_key.status == "paused") else "invalid_api_key"
+        msg = "API key is currently paused by your organizer." if code == "api_key_paused" else "Invalid or revoked API key."
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail={"error": {"code": "invalid_api_key", "message": "Invalid or revoked API key."}},
+            detail={"error": {"code": code, "message": msg}},
         )
     k_exp = ensure_utc(api_key.expires_at)
     if k_exp is not None and k_exp <= now:
@@ -91,11 +93,22 @@ def list_gateway_models(
     if api_key.allowed_models_json is not None:
         allowed &= set(api_key.allowed_models_json)
 
+    overrides = {
+        o.model_id: o
+        for o in db.scalars(
+            select(OrganizationModelOverride).where(
+                OrganizationModelOverride.organization_id == program.organization_id
+            )
+        ).all()
+    }
     models = db.scalars(
         select(ModelCatalog).where(ModelCatalog.is_enabled == True)  # noqa: E712
     ).all()
     data = []
     for m in models:
+        ov = overrides.get(m.model_id)
+        if ov is not None and ov.is_enabled is False:
+            continue
         if m.model_id not in allowed:
             continue
         if use_simulated and m.provider != "demo":
@@ -121,7 +134,9 @@ def get_gateway_balance(
 ) -> dict:
     raw_key = _extract_bearer_token(authorization)
     _api_key, participant, program = _resolve_active_key_context(db, raw_key)
-    acct = get_or_create_budget_account(db, "participant", participant.id)
+    org = db.get(Organization, program.organization_id)
+    pool = "simulated" if (org is None or org.is_demo or org.operating_mode == "simulated") else "live"
+    acct = get_or_create_budget_account(db, "participant", participant.id, pool=pool)
     avail = available_micros(acct)
     return {
         "participant_id": participant.id,

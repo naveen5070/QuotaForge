@@ -10,11 +10,10 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.accounting.ledger import available_micros, get_or_create_budget_account
-from app.core.config import get_settings
 from app.core.time import ensure_utc, utcnow
 from app.database.session import get_db
 from app.gateway.service import execute_gateway_chat, micros_to_usd_str
-from app.models import ApiKey, GatewayRequest, ModelCatalog, Program
+from app.models import ApiKey, GatewayRequest, ModelCatalog, OrganizationModelOverride, Program
 from app.schemas.gateway import ChatCompletionRequest, ChatCompletionResponse
 from app.security.deps import AuthContext, require_participant, require_participant_csrf
 from app.security.tokens import generate_api_key
@@ -79,7 +78,9 @@ def participant_overview(
     if program is None:
         raise HTTPException(status_code=404, detail="Program not found.")
 
-    acct = get_or_create_budget_account(db, "participant", participant.id)
+    org = auth.organization
+    pool = "simulated" if (org is None or org.is_demo or org.operating_mode == "simulated") else "live"
+    acct = get_or_create_budget_account(db, "participant", participant.id, pool=pool)
     avail = available_micros(acct)
     warning = _warning_level(acct.allocated_micros, acct.consumed_micros + acct.reserved_micros)
 
@@ -138,13 +139,23 @@ def participant_overview(
         .limit(10)
     ).all()
 
-    settings = get_settings()
     org = auth.organization
-    org_is_sim = settings.is_demo_mode or (org is not None and (org.is_demo or org.operating_mode == "simulated"))
+    org_is_sim = org is None or org.is_demo or org.operating_mode == "simulated"
+    overrides = {
+        o.model_id: o
+        for o in db.scalars(
+            select(OrganizationModelOverride).where(
+                OrganizationModelOverride.organization_id == participant.organization_id
+            )
+        ).all()
+    }
     allowed_models = []
     for mid in program.allowed_models_json or []:
         m = db.scalar(select(ModelCatalog).where(ModelCatalog.model_id == mid, ModelCatalog.is_enabled == True))  # noqa: E712
         if m is None:
+            continue
+        ov = overrides.get(m.model_id)
+        if ov is not None and ov.is_enabled is False:
             continue
         if org_is_sim and m.provider != "demo":
             continue
@@ -278,8 +289,9 @@ def create_own_key(
             detail="Maximum of 5 active API keys per participant. Revoke an existing key first.",
         )
 
-    settings = get_settings()
-    gen = generate_api_key(settings.operating_mode)
+    org = auth.organization
+    key_mode = "live" if (org and not org.is_demo and org.operating_mode == "live") else "demo"
+    gen = generate_api_key(key_mode)
     expires_at = (
         utcnow() + timedelta(days=payload.expires_in_days)
         if payload.expires_in_days
@@ -299,6 +311,7 @@ def create_own_key(
     db.flush()
     record_audit_event(
         db,
+        organization_id=auth.organization_id,
         actor_user_id=auth.user.id,
         actor_role="participant",
         action="api_key.create_self",
@@ -340,8 +353,9 @@ def rotate_own_key(
     old_key.status = "revoked"
     old_key.revoked_at = now
 
-    settings = get_settings()
-    gen = generate_api_key(settings.operating_mode)
+    org = auth.organization
+    key_mode = "live" if (org and not org.is_demo and org.operating_mode == "live") else "demo"
+    gen = generate_api_key(key_mode)
     new_key = ApiKey(
         participant_id=participant.id,
         program_id=participant.program_id,
@@ -358,6 +372,7 @@ def rotate_own_key(
     db.flush()
     record_audit_event(
         db,
+        organization_id=auth.organization_id,
         actor_user_id=auth.user.id,
         actor_role="participant",
         action="api_key.rotate_self",
@@ -395,6 +410,7 @@ def revoke_own_key(
     key.revoked_at = utcnow()
     record_audit_event(
         db,
+        organization_id=auth.organization_id,
         actor_user_id=auth.user.id,
         actor_role="participant",
         action="api_key.revoke_self",
