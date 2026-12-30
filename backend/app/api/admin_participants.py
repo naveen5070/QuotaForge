@@ -19,7 +19,7 @@ from app.core.config import get_settings
 from app.core.time import ensure_utc, utcnow
 from app.database.session import get_db
 from app.gateway.service import micros_to_usd_str
-from app.models import ApiKey, BudgetAccount, GatewayRequest, ParticipantProfile, Program, User
+from app.models import ApiKey, GatewayRequest, ParticipantProfile, Program, User
 from app.security.deps import AuthContext, require_admin, require_admin_csrf
 from app.security.passwords import hash_password
 from app.security.redaction import sanitize_csv_cell

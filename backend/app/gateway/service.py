@@ -7,7 +7,7 @@ import uuid
 from decimal import Decimal
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.accounting.ledger import (
@@ -49,6 +49,7 @@ from app.schemas.gateway import (
     QuotaForgeMetadata,
 )
 from app.security.tokens import hash_api_key
+from app.services.audit import record_audit_event
 
 
 def micros_to_usd_str(micros: int | None) -> str | None:
@@ -476,39 +477,8 @@ async def execute_gateway_chat(
         )
 
     try:
-        # Optional program daily cost cap check
-        if program.max_daily_cost_micros is not None:
-            day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-            daily_spent = db.scalar(
-                select(func.coalesce(func.sum(GatewayRequest.estimated_cost_micros), 0)).where(
-                    GatewayRequest.program_id == program.id,
-                    GatewayRequest.created_at >= day_start,
-                    GatewayRequest.status == "success",
-                )
-            )
-            if int(daily_spent or 0) >= program.max_daily_cost_micros:
-                _record_rejected_request(
-                    db,
-                    request_id=request_id,
-                    organization_id=participant.organization_id,
-                    program_id=program.id,
-                    participant_id=participant.id,
-                    api_key_id=api_key.id,
-                    provider=model.provider,
-                    model_id=payload.model,
-                    http_status=status.HTTP_402_PAYMENT_REQUIRED,
-                    error_code="program_daily_limit_reached",
-                    error_message="Program daily spending limit has been reached.",
-                    is_simulated=is_sim,
-                )
-                _raise_gateway_error(
-                    status.HTTP_402_PAYMENT_REQUIRED,
-                    "program_daily_limit_reached",
-                    "Program daily spending limit has been reached.",
-                    request_id,
-                )
-
         # 11 & 12. Estimate & reserve budget atomically BEFORE provider call
+        # (also enforces program UTC daily cap transactionally under lock)
         reserve_micros = estimate_reservation_micros(
             estimated_input_tokens=est_input_tokens,
             max_output_tokens=payload.max_tokens,
@@ -526,8 +496,14 @@ async def execute_gateway_chat(
                 pricing_version_id=pricing.id,
                 amount_micros=reserve_micros,
                 model_id=model.model_id,
+                program_max_daily_cost_micros=program.max_daily_cost_micros,
             )
         except InsufficientBudgetError as exc:
+            err_code = (
+                "program_daily_limit_reached"
+                if exc.scope == "program_daily"
+                else f"insufficient_{exc.scope}_budget"
+            )
             _record_rejected_request(
                 db,
                 request_id=request_id,
@@ -538,13 +514,13 @@ async def execute_gateway_chat(
                 provider=model.provider,
                 model_id=payload.model,
                 http_status=status.HTTP_402_PAYMENT_REQUIRED,
-                error_code=f"insufficient_{exc.scope}_budget",
+                error_code=err_code,
                 error_message=str(exc),
                 is_simulated=is_sim,
             )
             _raise_gateway_error(
                 status.HTTP_402_PAYMENT_REQUIRED,
-                f"insufficient_{exc.scope}_budget",
+                err_code,
                 str(exc),
                 request_id,
             )
@@ -645,6 +621,21 @@ async def execute_gateway_chat(
         breakdown = calculate_actual_cost_micros(provider_resp.usage, pricing)
         if breakdown is not None:
             actual_cost = breakdown.total_cost_micros
+            if actual_cost > reserve_micros:
+                record_audit_event(
+                    db,
+                    actor_user_id=participant.user_id,
+                    actor_role="system",
+                    action="accounting.overage_detected",
+                    target_type="request",
+                    target_id=request_id,
+                    metadata={
+                        "reserved_micros": reserve_micros,
+                        "actual_cost_micros": actual_cost,
+                        "overage_micros": actual_cost - reserve_micros,
+                        "model_id": model.model_id,
+                    },
+                )
             settle_reservation(
                 db,
                 request_id=res_result.reservation.request_id,

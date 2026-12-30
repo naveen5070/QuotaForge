@@ -14,16 +14,17 @@ from sqlalchemy import select
 from app.accounting.ledger import (
     InsufficientBudgetError,
     available_micros,
+    mark_reservation_unresolved,
+    release_reservation,
     reserve_budget_atomic,
     settle_reservation,
 )
 from app.accounting.pricing import calculate_actual_cost_micros, estimate_reservation_micros
 from app.core.time import utcnow
 from app.models import (
+    AccountingLedgerEntry,
     ApiKey,
     BudgetAccount,
-    BudgetReservation,
-    GatewayRequest,
     ModelCatalog,
     ModelPricingVersion,
     Program,
@@ -504,3 +505,172 @@ def test_gemini_provider_normalization_and_missing_usage(monkeypatch) -> None:
 
     asyncio.run(run_cases())
     get_settings.cache_clear()
+
+
+def test_simultaneous_settlements_and_release_race_consistency(test_db_session_factory) -> None:
+    """Verify simultaneous settlements, duplicate settlement, and release-vs-settle race."""
+    with test_db_session_factory() as db:
+        pv = db.scalar(select(ModelPricingVersion).limit(1))
+        assert pv is not None
+        pv_id = pv.id
+        acct_before = db.scalar(
+            select(BudgetAccount).where(
+                BudgetAccount.scope_type == "participant", BudgetAccount.scope_id == 1
+            )
+        )
+        assert acct_before is not None
+        initial_consumed = acct_before.consumed_micros
+        initial_reserved = acct_before.reserved_micros
+
+        for i in range(4):
+            reserve_budget_atomic(
+                db,
+                request_id=f"sim_settle_{i}",
+                idempotency_key=None,
+                organization_id=1,
+                program_id=1,
+                participant_id=1,
+                pricing_version_id=pv_id,
+                amount_micros=500,
+                model_id="demo-chat",
+            )
+
+    # 1. Simultaneous settlements across 4 distinct reservations
+    def settle_one(idx: int) -> str:
+        with test_db_session_factory() as db:
+            res = settle_reservation(
+                db, request_id=f"sim_settle_{idx}", actual_cost_micros=300, model_id="demo-chat"
+            )
+            return res.status if res else "none"
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        statuses = list(pool.map(settle_one, [0, 1, 2]))
+    assert statuses == ["settled", "settled", "settled"]
+
+    # 2. Duplicate settlement attempts on already-settled reservation must be no-ops
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        dup_statuses = list(pool.map(settle_one, [0, 0, 0, 0]))
+    assert dup_statuses == ["settled", "settled", "settled", "settled"]
+
+    # 3. Simultaneous release vs settlement race on sim_settle_3: only ONE wins
+    def race_worker(action: str) -> str:
+        with test_db_session_factory() as db:
+            if action == "settle":
+                res = settle_reservation(
+                    db, request_id="sim_settle_3", actual_cost_micros=200, model_id="demo-chat"
+                )
+            else:
+                res = release_reservation(
+                    db, request_id="sim_settle_3", model_id="demo-chat", reason="race"
+                )
+            return res.status if res else "none"
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        race_results = list(pool.map(race_worker, ["settle", "release", "settle", "release"]))
+    assert len(set(race_results)) == 1
+    expected_final_3 = 200 if race_results[0] == "settled" else 0
+
+    with test_db_session_factory() as db:
+        acct_after = db.scalar(
+            select(BudgetAccount).where(
+                BudgetAccount.scope_type == "participant", BudgetAccount.scope_id == 1
+            )
+        )
+        assert acct_after is not None
+        assert acct_after.reserved_micros == initial_reserved
+        assert acct_after.consumed_micros == initial_consumed + 900 + expected_final_3
+
+        # Ensure only 1 settlement ledger entry per participant for sim_settle_0
+        entries = db.scalars(
+            select(AccountingLedgerEntry).where(
+                AccountingLedgerEntry.request_id == "sim_settle_0",
+                AccountingLedgerEntry.scope_type == "participant",
+                AccountingLedgerEntry.entry_type == "settlement",
+            )
+        ).all()
+        assert len(entries) == 1
+
+
+def test_daily_program_budget_enforcement_includes_pending_and_concurrent(
+    test_db_session_factory,
+) -> None:
+    """Daily UTC program cap must account for settled + reserved + unresolved + incoming."""
+    with test_db_session_factory() as db:
+        pv = db.scalar(select(ModelPricingVersion).limit(1))
+        assert pv is not None
+        pv_id = pv.id
+
+        # Reserve 400 and mark unresolved (still counts against daily cap)
+        reserve_budget_atomic(
+            db,
+            request_id="daily_unres_1",
+            idempotency_key=None,
+            organization_id=1,
+            program_id=1,
+            participant_id=1,
+            pricing_version_id=pv_id,
+            amount_micros=400,
+            model_id="demo-chat",
+            program_max_daily_cost_micros=1000,
+        )
+        mark_reservation_unresolved(
+            db, request_id="daily_unres_1", model_id="demo-chat", reason="timeout"
+        )
+
+    # Concurrent attempts of 350 micros each against remaining 600 daily cap -> only 1 can succeed
+    def try_daily(idx: int) -> bool:
+        with test_db_session_factory() as db:
+            try:
+                reserve_budget_atomic(
+                    db,
+                    request_id=f"daily_conc_{idx}",
+                    idempotency_key=None,
+                    organization_id=1,
+                    program_id=1,
+                    participant_id=1,
+                    pricing_version_id=pv_id,
+                    amount_micros=350,
+                    model_id="demo-chat",
+                    program_max_daily_cost_micros=1000,
+                )
+                return True
+            except InsufficientBudgetError as exc:
+                assert exc.scope == "program_daily"
+                return False
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(try_daily, range(6)))
+
+    assert sum(1 for r in results if r) == 1
+
+
+def test_overage_above_reservation_recorded_explicitly(test_db_session_factory) -> None:
+    """When actual usage exceeds reservation, full cost is consumed and overage is logged."""
+    with test_db_session_factory() as db:
+        pv = db.scalar(select(ModelPricingVersion).limit(1))
+        assert pv is not None
+        reserve_budget_atomic(
+            db,
+            request_id="overage_req_1",
+            idempotency_key=None,
+            organization_id=1,
+            program_id=1,
+            participant_id=1,
+            pricing_version_id=pv.id,
+            amount_micros=100,
+            model_id="demo-chat",
+        )
+        res = settle_reservation(
+            db, request_id="overage_req_1", actual_cost_micros=180, model_id="demo-chat"
+        )
+        assert res is not None
+        assert res.settled_micros == 180
+        entry = db.scalar(
+            select(AccountingLedgerEntry).where(
+                AccountingLedgerEntry.request_id == "overage_req_1",
+                AccountingLedgerEntry.scope_type == "participant",
+                AccountingLedgerEntry.entry_type == "settlement",
+            )
+        )
+        assert entry is not None
+        assert "OVERAGE: +80 micros" in entry.description

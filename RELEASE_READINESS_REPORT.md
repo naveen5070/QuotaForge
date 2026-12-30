@@ -16,7 +16,8 @@ All locally achievable checks—including the 18-test backend suite, 3-test fron
 ## 2. What Was Tested & Observed
 
 ### A. Backend Automated Tests (`python -m pytest -v`)
-- **Result:** `18 passed in 15.53s`
+- **Result:** `21 passed, 1 skipped in 23.18s` (the 1 skipped test is `test_postgres_concurrent_reservations_and_settlements` in `tests/test_postgres_integration.py`, which skips when `TEST_DATABASE_URL` is unset).
+- **Ruff Lint (`python -m ruff check app tests`):** `All checks passed!` (0 errors).
 - **Covered:**
   - Auth, password hashing (`scrypt`), session expiration, CSRF enforcement, RBAC & participant isolation.
   - Gateway 20-step lifecycle (`/v1/chat/completions`, `/v1/models`, `/v1/balance`, `/v1/usage`).
@@ -57,9 +58,12 @@ All locally achievable checks—including the 18-test backend suite, 3-test fron
 1. **Browser Console 401/404 Noise on Initial Load:**
    - *Finding:* Initial Playwright run flagged a `401` on `/api/auth/me` (expected when unauthenticated) and a `404` for `/favicon.ico`.
    - *Fix:* Added non-throwing `GET /api/auth/session` for browser bootstrap (keeping `GET /api/auth/me` strictly `401` for API clients) and added an inline SVG favicon in `frontend/index.html`. Re-ran Playwright E2E and confirmed `consoleErrors: []` and `serverErrors: []`.
-2. **Playwright E2E Locator Strictness & Pagination:**
-   - *Finding:* `[SIMULATED DEMO RESPONSE]` matched both the response card and JSON preview; `Maya Patel` appeared on page 4 due to descending creation order.
-   - *Fix:* Scoped locators cleanly and exercised the Participants search filter (`"Maya"`) in the E2E test.
+3. **Atomic Settlement, Release & UTC Daily Budget Enforcement:**
+   - *Finding:* `settle_reservation`, `release_reservation`, and `resolve_unresolved_reservation` previously used Python read-modify-write on `BudgetAccount` balances, and the program daily budget check only summed prior successful requests without locking pending reservations.
+   - *Fix:* Added atomic conditional `UPDATE BudgetReservation WHERE status = 'reserved'` (or `'unresolved'`) claims, atomic SQL arithmetic updates across `organization -> program -> participant` in consistent lock order, transactional UTC daily cap enforcement (`settled + reserved + unresolved + incoming`) inside `reserve_budget_atomic`, conservative Gemini input token estimation (`ceil(chars/2.0) + 64`), and explicit overage audit/ledger logging.
+4. **Ruff Lint, Docker Env Forwarding & PostgreSQL Integration Tests:**
+   - *Finding:* 3 unused imports flagged by `ruff check app tests`; `docker-compose.yml` did not forward `COOKIE_SECURE`, `RATE_LIMIT_FAIL_MODE`, `BOOTSTRAP_ADMIN_EMAIL`, `BOOTSTRAP_ADMIN_PASSWORD`, and `GEMINI_TIMEOUT_SECONDS`; CI lacked `TEST_DATABASE_URL` for dedicated PostgreSQL concurrency tests.
+   - *Fix:* Removed unused imports, forwarded all env vars in `docker-compose.yml`, added `tests/test_postgres_integration.py` gated on `TEST_DATABASE_URL`, and updated `.github/workflows/ci.yml`.
 
 ---
 

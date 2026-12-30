@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from sqlalchemy import select, update
+from sqlalchemy import case, func, select, update
 from sqlalchemy.orm import Session
 
 from app.core.time import utcnow
@@ -12,7 +12,7 @@ from app.models import AccountingLedgerEntry, BudgetAccount, BudgetReservation
 
 
 class InsufficientBudgetError(Exception):
-    """Raised when organization, program, or participant budget cannot cover a reservation."""
+    """Raised when organization, program, program daily, or participant budget cannot cover a reservation."""
 
     def __init__(self, scope: str, message: str) -> None:
         super().__init__(message)
@@ -23,6 +23,11 @@ class InsufficientBudgetError(Exception):
 class ReservationResult:
     reservation: BudgetReservation
     is_idempotent_replay: bool = False
+
+
+def _utc_day_start():
+    now = utcnow()
+    return now.replace(hour=0, minute=0, second=0, microsecond=0)
 
 
 def get_or_create_budget_account(
@@ -65,22 +70,37 @@ def allocate_or_adjust_budget(
     entry_type: str = "adjustment",
 ) -> BudgetAccount:
     """Atomically adjust a budget account's allocated_micros and record a ledger entry."""
-    acct = get_or_create_budget_account(db, scope_type, scope_id, 0)
-    new_allocated = acct.allocated_micros + delta_micros
-    if new_allocated < 0:
+    get_or_create_budget_account(db, scope_type, scope_id, 0)
+    now = utcnow()
+    res = db.execute(
+        update(BudgetAccount)
+        .where(
+            BudgetAccount.scope_type == scope_type,
+            BudgetAccount.scope_id == scope_id,
+            (BudgetAccount.allocated_micros + delta_micros) >= 0,
+        )
+        .values(
+            allocated_micros=BudgetAccount.allocated_micros + delta_micros,
+            updated_at=now,
+        )
+    )
+    if res.rowcount != 1:
         raise ValueError("Budget allocation cannot become negative.")
-    acct.allocated_micros = new_allocated
-    acct.updated_at = utcnow()
-    db.flush()
 
-    avail = available_micros(acct)
+    acct = db.scalar(
+        select(BudgetAccount).where(
+            BudgetAccount.scope_type == scope_type,
+            BudgetAccount.scope_id == scope_id,
+        )
+    )
+    assert acct is not None
     db.add(
         AccountingLedgerEntry(
             entry_type=entry_type,
             scope_type=scope_type,
             scope_id=scope_id,
             amount_micros=delta_micros,
-            balance_after_micros=avail,
+            balance_after_micros=available_micros(acct),
             description=description,
             created_by_user_id=actor_user_id,
         )
@@ -99,11 +119,13 @@ def reserve_budget_atomic(
     pricing_version_id: int,
     amount_micros: int,
     model_id: str,
+    program_max_daily_cost_micros: int | None = None,
 ) -> ReservationResult:
     """Atomically reserve funds across organization, program, and participant accounts.
 
-    Uses conditional atomic UPDATE statements so concurrent requests cannot overspend
-    shared organization, program, or participant budgets.
+    Uses conditional atomic UPDATE statements in consistent lock order
+    (organization -> program -> participant) so concurrent requests cannot overspend
+    shared budgets or bypass the UTC daily program cap.
     """
     if idempotency_key:
         existing = db.scalar(
@@ -115,6 +137,7 @@ def reserve_budget_atomic(
         if existing is not None:
             return ReservationResult(reservation=existing, is_idempotent_replay=True)
 
+    now = utcnow()
     scopes = [
         ("organization", organization_id),
         ("program", program_id),
@@ -132,7 +155,7 @@ def reserve_budget_atomic(
             )
             .values(
                 reserved_micros=BudgetAccount.reserved_micros + amount_micros,
-                updated_at=utcnow(),
+                updated_at=now,
             )
         )
         res = db.execute(stmt)
@@ -141,6 +164,36 @@ def reserve_budget_atomic(
             raise InsufficientBudgetError(
                 scope_type,
                 f"Insufficient available {scope_type} budget for this request.",
+            )
+
+    # Enforce UTC daily program cap while holding the program BudgetAccount row lock
+    if program_max_daily_cost_micros is not None:
+        day_start = _utc_day_start()
+        settled_today = int(
+            db.scalar(
+                select(func.coalesce(func.sum(BudgetReservation.settled_micros), 0)).where(
+                    BudgetReservation.program_id == program_id,
+                    BudgetReservation.created_at >= day_start,
+                    BudgetReservation.status == "settled",
+                )
+            )
+            or 0
+        )
+        pending_today = int(
+            db.scalar(
+                select(func.coalesce(func.sum(BudgetReservation.reserved_micros), 0)).where(
+                    BudgetReservation.program_id == program_id,
+                    BudgetReservation.created_at >= day_start,
+                    BudgetReservation.status.in_(["reserved", "unresolved"]),
+                )
+            )
+            or 0
+        )
+        if (settled_today + pending_today + amount_micros) > program_max_daily_cost_micros:
+            db.rollback()
+            raise InsufficientBudgetError(
+                "program_daily",
+                "Program UTC daily spending limit (settled + reserved + unresolved) has been reached.",
             )
 
     reservation = BudgetReservation(
@@ -185,24 +238,21 @@ def reserve_budget_atomic(
     return ReservationResult(reservation=reservation, is_idempotent_replay=False)
 
 
-def settle_reservation(
+def _apply_atomic_settlement_to_accounts(
     db: Session,
     *,
-    request_id: str,
-    actual_cost_micros: int,
-    model_id: str,
-) -> BudgetReservation | None:
-    """Idempotently settle a reservation, consuming actual cost and releasing unused funds."""
-    reservation = db.scalar(
-        select(BudgetReservation).where(BudgetReservation.request_id == request_id)
-    )
-    if reservation is None:
-        return None
-    if reservation.status != "reserved":
-        return reservation
-
-    reserved = reservation.reserved_micros
-    unused = max(0, reserved - actual_cost_micros)
+    reservation: BudgetReservation,
+    reserved: int,
+    final_cost: int,
+    model_id: str | None,
+    entry_action: str,
+    settlement_desc: str,
+    actor_user_id: int | None = None,
+) -> None:
+    """Apply atomic SQL arithmetic updates across organization -> program -> participant."""
+    now = utcnow()
+    unused = max(0, reserved - final_cost)
+    overage = max(0, final_cost - reserved)
 
     scopes = [
         ("organization", reservation.organization_id),
@@ -210,6 +260,21 @@ def settle_reservation(
         ("participant", reservation.participant_id),
     ]
     for scope_type, scope_id in scopes:
+        db.execute(
+            update(BudgetAccount)
+            .where(
+                BudgetAccount.scope_type == scope_type,
+                BudgetAccount.scope_id == scope_id,
+            )
+            .values(
+                reserved_micros=case(
+                    (BudgetAccount.reserved_micros >= reserved, BudgetAccount.reserved_micros - reserved),
+                    else_=0,
+                ),
+                consumed_micros=BudgetAccount.consumed_micros + final_cost,
+                updated_at=now,
+            )
+        )
         acct = db.scalar(
             select(BudgetAccount).where(
                 BudgetAccount.scope_type == scope_type,
@@ -218,44 +283,100 @@ def settle_reservation(
         )
         if acct is None:
             continue
-        acct.reserved_micros = max(0, acct.reserved_micros - reserved)
-        acct.consumed_micros = acct.consumed_micros + actual_cost_micros
-        acct.updated_at = utcnow()
-        db.flush()
+        avail = available_micros(acct)
 
-        db.add(
-            AccountingLedgerEntry(
-                entry_type="settlement",
-                scope_type=scope_type,
-                scope_id=scope_id,
-                amount_micros=-actual_cost_micros,
-                balance_after_micros=available_micros(acct),
-                request_id=request_id,
-                reservation_id=reservation.id,
-                pricing_version_id=reservation.pricing_version_id,
-                model_id=model_id,
-                description=f"Settled actual usage ({actual_cost_micros} micros)",
+        if entry_action == "settle":
+            desc = settlement_desc
+            if overage > 0:
+                desc = f"{settlement_desc} [OVERAGE: +{overage} micros above reservation]"
+            db.add(
+                AccountingLedgerEntry(
+                    entry_type="settlement",
+                    scope_type=scope_type,
+                    scope_id=scope_id,
+                    amount_micros=-final_cost,
+                    balance_after_micros=avail,
+                    request_id=reservation.request_id,
+                    reservation_id=reservation.id,
+                    pricing_version_id=reservation.pricing_version_id,
+                    model_id=model_id,
+                    description=desc[:255],
+                    created_by_user_id=actor_user_id,
+                )
             )
-        )
-        if unused > 0:
+            if unused > 0:
+                db.add(
+                    AccountingLedgerEntry(
+                        entry_type="release",
+                        scope_type=scope_type,
+                        scope_id=scope_id,
+                        amount_micros=unused,
+                        balance_after_micros=avail,
+                        request_id=reservation.request_id,
+                        reservation_id=reservation.id,
+                        pricing_version_id=reservation.pricing_version_id,
+                        model_id=model_id,
+                        description=f"Released unused reservation ({unused} micros)",
+                        created_by_user_id=actor_user_id,
+                    )
+                )
+        else:
             db.add(
                 AccountingLedgerEntry(
                     entry_type="release",
                     scope_type=scope_type,
                     scope_id=scope_id,
-                    amount_micros=unused,
-                    balance_after_micros=available_micros(acct),
-                    request_id=request_id,
+                    amount_micros=reserved,
+                    balance_after_micros=avail,
+                    request_id=reservation.request_id,
                     reservation_id=reservation.id,
                     pricing_version_id=reservation.pricing_version_id,
                     model_id=model_id,
-                    description=f"Released unused reservation ({unused} micros)",
+                    description=settlement_desc[:255],
+                    created_by_user_id=actor_user_id,
                 )
             )
 
-    reservation.status = "settled"
-    reservation.settled_micros = actual_cost_micros
-    reservation.settled_at = utcnow()
+
+def settle_reservation(
+    db: Session,
+    *,
+    request_id: str,
+    actual_cost_micros: int,
+    model_id: str,
+) -> BudgetReservation | None:
+    """Atomically and idempotently settle a reservation exactly once."""
+    now = utcnow()
+    claim = db.execute(
+        update(BudgetReservation)
+        .where(
+            BudgetReservation.request_id == request_id,
+            BudgetReservation.status == "reserved",
+        )
+        .values(
+            status="settled",
+            settled_micros=actual_cost_micros,
+            settled_at=now,
+        )
+    )
+    reservation = db.scalar(
+        select(BudgetReservation).where(BudgetReservation.request_id == request_id)
+    )
+    if reservation is None:
+        return None
+    if claim.rowcount != 1:
+        db.rollback()
+        return reservation
+
+    _apply_atomic_settlement_to_accounts(
+        db,
+        reservation=reservation,
+        reserved=reservation.reserved_micros,
+        final_cost=actual_cost_micros,
+        model_id=model_id,
+        entry_action="settle",
+        settlement_desc=f"Settled actual usage ({actual_cost_micros} micros)",
+    )
     db.commit()
     db.refresh(reservation)
     return reservation
@@ -268,51 +389,38 @@ def release_reservation(
     model_id: str,
     reason: str,
 ) -> BudgetReservation | None:
-    """Idempotently release 100% of a reservation when no billable provider work occurred."""
+    """Atomically and idempotently release 100% of a reservation exactly once."""
+    now = utcnow()
+    claim = db.execute(
+        update(BudgetReservation)
+        .where(
+            BudgetReservation.request_id == request_id,
+            BudgetReservation.status == "reserved",
+        )
+        .values(
+            status="released",
+            settled_micros=0,
+            settled_at=now,
+        )
+    )
     reservation = db.scalar(
         select(BudgetReservation).where(BudgetReservation.request_id == request_id)
     )
     if reservation is None:
         return None
-    if reservation.status != "reserved":
+    if claim.rowcount != 1:
+        db.rollback()
         return reservation
 
-    reserved = reservation.reserved_micros
-    scopes = [
-        ("organization", reservation.organization_id),
-        ("program", reservation.program_id),
-        ("participant", reservation.participant_id),
-    ]
-    for scope_type, scope_id in scopes:
-        acct = db.scalar(
-            select(BudgetAccount).where(
-                BudgetAccount.scope_type == scope_type,
-                BudgetAccount.scope_id == scope_id,
-            )
-        )
-        if acct is None:
-            continue
-        acct.reserved_micros = max(0, acct.reserved_micros - reserved)
-        acct.updated_at = utcnow()
-        db.flush()
-        db.add(
-            AccountingLedgerEntry(
-                entry_type="release",
-                scope_type=scope_type,
-                scope_id=scope_id,
-                amount_micros=reserved,
-                balance_after_micros=available_micros(acct),
-                request_id=request_id,
-                reservation_id=reservation.id,
-                pricing_version_id=reservation.pricing_version_id,
-                model_id=model_id,
-                description=f"Released reservation: {reason}",
-            )
-        )
-
-    reservation.status = "released"
-    reservation.settled_micros = 0
-    reservation.settled_at = utcnow()
+    _apply_atomic_settlement_to_accounts(
+        db,
+        reservation=reservation,
+        reserved=reservation.reserved_micros,
+        final_cost=0,
+        model_id=model_id,
+        entry_action="release",
+        settlement_desc=f"Released reservation: {reason}",
+    )
     db.commit()
     db.refresh(reservation)
     return reservation
@@ -325,17 +433,23 @@ def mark_reservation_unresolved(
     model_id: str,
     reason: str,
 ) -> BudgetReservation | None:
-    """Hold reservation in unresolved state when provider outcome is uncertain."""
+    """Atomically hold reservation in unresolved state when provider outcome is uncertain."""
+    claim = db.execute(
+        update(BudgetReservation)
+        .where(
+            BudgetReservation.request_id == request_id,
+            BudgetReservation.status == "reserved",
+        )
+        .values(status="unresolved")
+    )
     reservation = db.scalar(
         select(BudgetReservation).where(BudgetReservation.request_id == request_id)
     )
     if reservation is None:
         return None
-    if reservation.status != "reserved":
+    if claim.rowcount != 1:
+        db.rollback()
         return reservation
-
-    reservation.status = "unresolved"
-    db.flush()
 
     acct = db.scalar(
         select(BudgetAccount).where(
@@ -372,53 +486,42 @@ def resolve_unresolved_reservation(
     actor_user_id: int,
     note: str,
 ) -> BudgetReservation:
-    """Admin reconciliation for an unresolved reservation ('settle' or 'release')."""
+    """Atomically reconcile an unresolved reservation ('settle' or 'release') exactly once."""
+    now = utcnow()
+    final_cost = settled_micros if action == "settle" else 0
+    target_status = "settled" if action == "settle" else "released"
+
+    claim = db.execute(
+        update(BudgetReservation)
+        .where(
+            BudgetReservation.request_id == request_id,
+            BudgetReservation.status == "unresolved",
+        )
+        .values(
+            status=target_status,
+            settled_micros=final_cost,
+            settled_at=now,
+        )
+    )
     reservation = db.scalar(
         select(BudgetReservation).where(BudgetReservation.request_id == request_id)
     )
     if reservation is None:
         raise ValueError("Reservation not found.")
-    if reservation.status != "unresolved":
+    if claim.rowcount != 1:
+        db.rollback()
         raise ValueError(f"Reservation is already in '{reservation.status}' state.")
 
-    reserved = reservation.reserved_micros
-    final_cost = settled_micros if action == "settle" else 0
-    scopes = [
-        ("organization", reservation.organization_id),
-        ("program", reservation.program_id),
-        ("participant", reservation.participant_id),
-    ]
-    for scope_type, scope_id in scopes:
-        acct = db.scalar(
-            select(BudgetAccount).where(
-                BudgetAccount.scope_type == scope_type,
-                BudgetAccount.scope_id == scope_id,
-            )
-        )
-        if acct is None:
-            continue
-        acct.reserved_micros = max(0, acct.reserved_micros - reserved)
-        acct.consumed_micros = acct.consumed_micros + final_cost
-        acct.updated_at = utcnow()
-        db.flush()
-        db.add(
-            AccountingLedgerEntry(
-                entry_type="settlement" if action == "settle" else "release",
-                scope_type=scope_type,
-                scope_id=scope_id,
-                amount_micros=-final_cost if action == "settle" else reserved,
-                balance_after_micros=available_micros(acct),
-                request_id=request_id,
-                reservation_id=reservation.id,
-                pricing_version_id=reservation.pricing_version_id,
-                description=f"Admin resolved ({action}): {note}",
-                created_by_user_id=actor_user_id,
-            )
-        )
-
-    reservation.status = "settled" if action == "settle" else "released"
-    reservation.settled_micros = final_cost
-    reservation.settled_at = utcnow()
+    _apply_atomic_settlement_to_accounts(
+        db,
+        reservation=reservation,
+        reserved=reservation.reserved_micros,
+        final_cost=final_cost,
+        model_id=None,
+        entry_action=action,
+        settlement_desc=f"Admin resolved ({action}): {note}",
+        actor_user_id=actor_user_id,
+    )
     db.commit()
     db.refresh(reservation)
     return reservation

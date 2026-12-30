@@ -25,8 +25,11 @@ class GeminiProvider(BaseProvider):
     provider_name = "gemini"
 
     def estimate_input_tokens(self, messages: list[ChatMessage]) -> int:
-        total_chars = sum(len(m.content) + 12 for m in messages)
-        return max(16, math.ceil(total_chars / 3.2))
+        # Conservative pre-flight estimate (2 chars/token + framing overhead);
+        # character-based estimates are not guaranteed upper bounds for non-ASCII/dense text,
+        # so any post-call overage is recorded explicitly in the accounting ledger and audit log.
+        total_chars = sum(len(m.content) + 16 for m in messages)
+        return max(32, math.ceil(total_chars / 2.0) + 64)
 
     def _build_payload(self, request: NormalizedChatRequest) -> dict[str, Any]:
         system_parts: list[dict[str, str]] = []
