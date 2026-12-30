@@ -63,6 +63,7 @@ class User(Base):
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
     role: Mapped[str] = mapped_column(String(20), nullable=False, default="participant")
+    is_platform_admin: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     email_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     email_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -195,6 +196,9 @@ class UserSession(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    active_organization_id: Mapped[int | None] = mapped_column(
+        ForeignKey("organizations.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     token_hash: Mapped[str] = mapped_column(String(128), nullable=False, unique=True, index=True)
     csrf_token: Mapped[str] = mapped_column(String(128), nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -246,6 +250,7 @@ class Program(Base):
 class ParticipantProfile(Base):
     __tablename__ = "participant_profiles"
     __table_args__ = (
+        UniqueConstraint("organization_id", "user_id", name="uq_participant_org_user"),
         CheckConstraint(
             "status IN ('active', 'suspended', 'expired', 'revoked')",
             name="ck_participants_status",
@@ -253,7 +258,7 @@ class ParticipantProfile(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, unique=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     organization_id: Mapped[int] = mapped_column(
         ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True
     )
@@ -277,7 +282,7 @@ class ParticipantProfile(Base):
 class ApiKey(Base):
     __tablename__ = "api_keys"
     __table_args__ = (
-        CheckConstraint("status IN ('active', 'revoked', 'expired')", name="ck_api_keys_status"),
+        CheckConstraint("status IN ('active', 'paused', 'revoked', 'expired')", name="ck_api_keys_status"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -354,11 +359,53 @@ class ModelPricingVersion(Base):
     model: Mapped[ModelCatalog] = relationship(back_populates="pricing_versions")
 
 
+class OrganizationModelOverride(Base):
+    __tablename__ = "organization_model_overrides"
+    __table_args__ = (
+        UniqueConstraint("organization_id", "model_id", name="uq_org_model_override"),
+        CheckConstraint(
+            "input_cost_per_million_micros IS NULL OR input_cost_per_million_micros >= 0",
+            name="ck_org_model_input_cost",
+        ),
+        CheckConstraint(
+            "output_cost_per_million_micros IS NULL OR output_cost_per_million_micros >= 0",
+            name="ck_org_model_output_cost",
+        ),
+        CheckConstraint(
+            "cached_input_cost_per_million_micros IS NULL OR cached_input_cost_per_million_micros >= 0",
+            name="ck_org_model_cached_cost",
+        ),
+        CheckConstraint(
+            "reasoning_cost_per_million_micros IS NULL OR reasoning_cost_per_million_micros >= 0",
+            name="ck_org_model_reasoning_cost",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    organization_id: Mapped[int] = mapped_column(
+        ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    model_id: Mapped[str] = mapped_column(
+        ForeignKey("model_catalog.model_id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    is_enabled: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    input_cost_per_million_micros: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    output_cost_per_million_micros: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    cached_input_cost_per_million_micros: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    reasoning_cost_per_million_micros: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    pricing_source: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    is_verified: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+
 class BudgetAccount(Base):
     __tablename__ = "budget_accounts"
     __table_args__ = (
-        UniqueConstraint("scope_type", "scope_id", name="uq_budget_scope"),
+        UniqueConstraint("scope_type", "scope_id", "pool", name="uq_budget_scope_pool"),
         CheckConstraint("scope_type IN ('organization', 'program', 'participant')", name="ck_budget_scope_type"),
+        CheckConstraint("pool IN ('simulated', 'live')", name="ck_budget_pool"),
         CheckConstraint("allocated_micros >= 0", name="ck_budget_allocated_non_neg"),
         CheckConstraint("consumed_micros >= 0", name="ck_budget_consumed_non_neg"),
         CheckConstraint("reserved_micros >= 0", name="ck_budget_reserved_non_neg"),
@@ -367,6 +414,7 @@ class BudgetAccount(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     scope_type: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
     scope_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    pool: Mapped[str] = mapped_column(String(20), nullable=False, default="simulated", index=True)
     allocated_micros: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     consumed_micros: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     reserved_micros: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
@@ -397,6 +445,7 @@ class BudgetReservation(Base):
     pricing_version_id: Mapped[int] = mapped_column(
         ForeignKey("model_pricing_versions.id", ondelete="RESTRICT"), nullable=False
     )
+    pool: Mapped[str] = mapped_column(String(20), nullable=False, default="simulated", index=True)
     reserved_micros: Mapped[int] = mapped_column(BigInteger, nullable=False)
     settled_micros: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="reserved", index=True)
@@ -418,6 +467,7 @@ class AccountingLedgerEntry(Base):
     entry_type: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     scope_type: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
     scope_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    pool: Mapped[str] = mapped_column(String(20), nullable=False, default="simulated", index=True)
     amount_micros: Mapped[int] = mapped_column(BigInteger, nullable=False)
     balance_after_micros: Mapped[int] = mapped_column(BigInteger, nullable=False)
     request_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)

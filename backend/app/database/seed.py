@@ -16,15 +16,20 @@ from app.models import (
     AccountingLedgerEntry,
     ApiKey,
     AuditEvent,
+    AuthActionToken,
     BudgetAccount,
     BudgetReservation,
     GatewayRequest,
+    Invitation,
+    LocalEmailMessage,
     ModelCatalog,
     ModelPricingVersion,
     Organization,
     OrganizationMembership,
+    OrganizationModelOverride,
     ParticipantProfile,
     Program,
+    ProviderCredential,
     User,
     UserSession,
 )
@@ -132,26 +137,132 @@ def ensure_models_and_pricing(db: Session) -> None:
 
 
 def seed_demo_database(db: Session, *, force_reset: bool = False) -> None:
-    """Populate deterministic synthetic demo data. Safe and idempotent unless force_reset=True."""
+    """Populate deterministic synthetic demo data. Safe and idempotent.
+
+    When force_reset=True, ONLY organizations with is_demo=True and their exclusively
+    scoped child records are deleted. Real registered organizations, their users,
+    credentials, budgets, programs, requests, and global model catalogs are preserved.
+    """
     if force_reset:
-        for model in (
-            AuditEvent,
-            GatewayRequest,
-            AccountingLedgerEntry,
-            BudgetReservation,
-            BudgetAccount,
-            ApiKey,
-            ParticipantProfile,
-            Program,
-            OrganizationMembership,
-            UserSession,
-            User,
-            Organization,
-            ModelPricingVersion,
-            ModelCatalog,
-        ):
-            db.execute(delete(model))
-        db.commit()
+        demo_org_ids = list(
+            db.scalars(select(Organization.id).where(Organization.is_demo == True)).all()  # noqa: E712
+        )
+        if demo_org_ids:
+            demo_program_ids = list(
+                db.scalars(select(Program.id).where(Program.organization_id.in_(demo_org_ids))).all()
+            )
+            demo_participant_ids = list(
+                db.scalars(
+                    select(ParticipantProfile.id).where(
+                        ParticipantProfile.organization_id.in_(demo_org_ids)
+                    )
+                ).all()
+            )
+            demo_member_user_ids = list(
+                db.scalars(
+                    select(OrganizationMembership.user_id).where(
+                        OrganizationMembership.organization_id.in_(demo_org_ids)
+                    )
+                ).all()
+            )
+            # Only delete users who belong EXCLUSIVELY to demo org(s)
+            shared_user_ids = (
+                set(
+                    db.scalars(
+                        select(OrganizationMembership.user_id).where(
+                            OrganizationMembership.user_id.in_(demo_member_user_ids),
+                            OrganizationMembership.organization_id.notin_(demo_org_ids),
+                        )
+                    ).all()
+                )
+                if demo_member_user_ids
+                else set()
+            )
+            exclusive_demo_user_ids = [
+                uid for uid in set(demo_member_user_ids) if uid not in shared_user_ids
+            ]
+
+            db.execute(delete(AuditEvent).where(AuditEvent.organization_id.in_(demo_org_ids)))
+            db.execute(delete(LocalEmailMessage).where(LocalEmailMessage.organization_id.in_(demo_org_ids)))
+            db.execute(delete(Invitation).where(Invitation.organization_id.in_(demo_org_ids)))
+            db.execute(delete(ProviderCredential).where(ProviderCredential.organization_id.in_(demo_org_ids)))
+            db.execute(
+                delete(OrganizationModelOverride).where(
+                    OrganizationModelOverride.organization_id.in_(demo_org_ids)
+                )
+            )
+            db.execute(delete(GatewayRequest).where(GatewayRequest.organization_id.in_(demo_org_ids)))
+
+            demo_res_ids = list(
+                db.scalars(
+                    select(BudgetReservation.id).where(
+                        BudgetReservation.organization_id.in_(demo_org_ids)
+                    )
+                ).all()
+            )
+            if demo_res_ids:
+                db.execute(
+                    delete(AccountingLedgerEntry).where(
+                        AccountingLedgerEntry.reservation_id.in_(demo_res_ids)
+                    )
+                )
+            db.execute(
+                delete(AccountingLedgerEntry).where(
+                    AccountingLedgerEntry.scope_type == "organization",
+                    AccountingLedgerEntry.scope_id.in_(demo_org_ids),
+                )
+            )
+            db.execute(
+                delete(BudgetAccount).where(
+                    BudgetAccount.scope_type == "organization",
+                    BudgetAccount.scope_id.in_(demo_org_ids),
+                )
+            )
+            if demo_program_ids:
+                db.execute(
+                    delete(AccountingLedgerEntry).where(
+                        AccountingLedgerEntry.scope_type == "program",
+                        AccountingLedgerEntry.scope_id.in_(demo_program_ids),
+                    )
+                )
+                db.execute(
+                    delete(BudgetAccount).where(
+                        BudgetAccount.scope_type == "program",
+                        BudgetAccount.scope_id.in_(demo_program_ids),
+                    )
+                )
+            if demo_participant_ids:
+                db.execute(
+                    delete(AccountingLedgerEntry).where(
+                        AccountingLedgerEntry.scope_type == "participant",
+                        AccountingLedgerEntry.scope_id.in_(demo_participant_ids),
+                    )
+                )
+                db.execute(
+                    delete(BudgetAccount).where(
+                        BudgetAccount.scope_type == "participant",
+                        BudgetAccount.scope_id.in_(demo_participant_ids),
+                    )
+                )
+                db.execute(delete(ApiKey).where(ApiKey.participant_id.in_(demo_participant_ids)))
+            db.execute(
+                delete(BudgetReservation).where(BudgetReservation.organization_id.in_(demo_org_ids))
+            )
+            db.execute(
+                delete(ParticipantProfile).where(ParticipantProfile.organization_id.in_(demo_org_ids))
+            )
+            db.execute(delete(Program).where(Program.organization_id.in_(demo_org_ids)))
+            db.execute(
+                delete(OrganizationMembership).where(
+                    OrganizationMembership.organization_id.in_(demo_org_ids)
+                )
+            )
+            if exclusive_demo_user_ids:
+                db.execute(delete(AuthActionToken).where(AuthActionToken.user_id.in_(exclusive_demo_user_ids)))
+                db.execute(delete(UserSession).where(UserSession.user_id.in_(exclusive_demo_user_ids)))
+                db.execute(delete(User).where(User.id.in_(exclusive_demo_user_ids)))
+            db.execute(delete(Organization).where(Organization.id.in_(demo_org_ids)))
+            db.commit()
 
     existing_demo = db.scalar(select(Organization).where(Organization.is_demo == True).limit(1))  # noqa: E712
     if existing_demo is not None:

@@ -472,7 +472,7 @@ def test_gemini_provider_normalization_and_missing_usage(monkeypatch) -> None:
             )
 
         monkeypatch.setattr(httpx.AsyncClient, "post", mock_post_ok)
-        out1 = await provider.generate_chat_completion(req)
+        out1 = await provider.generate_chat_completion(req, api_key_override="test-fake-gemini-key")
         assert out1.is_simulated is False
         assert out1.content == "Hi there!"
         assert out1.usage.usage_metadata_available is True
@@ -488,7 +488,7 @@ def test_gemini_provider_normalization_and_missing_usage(monkeypatch) -> None:
             )
 
         monkeypatch.setattr(httpx.AsyncClient, "post", mock_post_no_usage)
-        out2 = await provider.generate_chat_completion(req)
+        out2 = await provider.generate_chat_completion(req, api_key_override="test-fake-gemini-key")
         assert out2.usage.usage_metadata_available is False
         assert out2.usage.input_tokens is None
 
@@ -498,7 +498,7 @@ def test_gemini_provider_normalization_and_missing_usage(monkeypatch) -> None:
 
         monkeypatch.setattr(httpx.AsyncClient, "post", mock_post_timeout)
         try:
-            await provider.generate_chat_completion(req)
+            await provider.generate_chat_completion(req, api_key_override="test-fake-gemini-key")
             assert False, "Expected ProviderError on timeout"
         except ProviderError as exc:
             assert exc.uncertain_outcome is True

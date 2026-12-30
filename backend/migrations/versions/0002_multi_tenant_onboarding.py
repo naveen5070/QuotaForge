@@ -168,32 +168,48 @@ def upgrade() -> None:
             ),
             {"is_demo": True},
         )
-        # Backfill admin users as owner of first org
+        # Backfill admin users as owner of first org (idempotent)
         admins = bind.execute(sa.text("SELECT id, created_at FROM users WHERE role = 'admin'")).fetchall()
         for uid, created_at in admins:
-            bind.execute(
+            exists = bind.execute(
                 sa.text(
-                    "INSERT INTO organization_memberships (organization_id, user_id, role, is_active, created_at) "
-                    "VALUES (:oid, :uid, 'owner', :active, :ts)"
+                    "SELECT 1 FROM organization_memberships "
+                    "WHERE organization_id = :oid AND user_id = :uid LIMIT 1"
                 ),
-                {"oid": default_org_id, "uid": uid, "active": True, "ts": created_at},
-            )
+                {"oid": default_org_id, "uid": uid},
+            ).fetchone()
+            if exists is None:
+                bind.execute(
+                    sa.text(
+                        "INSERT INTO organization_memberships (organization_id, user_id, role, is_active, created_at) "
+                        "VALUES (:oid, :uid, 'owner', :active, :ts)"
+                    ),
+                    {"oid": default_org_id, "uid": uid, "active": True, "ts": created_at},
+                )
             bind.execute(
                 sa.text("UPDATE users SET email_verified = :ev, email_verified_at = created_at WHERE id = :uid"),
                 {"ev": True, "uid": uid},
             )
-        # Backfill participant memberships from participant_profiles
+        # Backfill participant memberships from participant_profiles (idempotent)
         parts = bind.execute(
             sa.text("SELECT user_id, organization_id, created_at FROM participant_profiles")
         ).fetchall()
         for uid, oid, created_at in parts:
-            bind.execute(
+            exists = bind.execute(
                 sa.text(
-                    "INSERT INTO organization_memberships (organization_id, user_id, role, is_active, created_at) "
-                    "VALUES (:oid, :uid, 'participant', :active, :ts)"
+                    "SELECT 1 FROM organization_memberships "
+                    "WHERE organization_id = :oid AND user_id = :uid LIMIT 1"
                 ),
-                {"oid": oid, "uid": uid, "active": True, "ts": created_at},
-            )
+                {"oid": oid, "uid": uid},
+            ).fetchone()
+            if exists is None:
+                bind.execute(
+                    sa.text(
+                        "INSERT INTO organization_memberships (organization_id, user_id, role, is_active, created_at) "
+                        "VALUES (:oid, :uid, 'participant', :active, :ts)"
+                    ),
+                    {"oid": oid, "uid": uid, "active": True, "ts": created_at},
+                )
             bind.execute(
                 sa.text("UPDATE users SET email_verified = :ev, email_verified_at = created_at WHERE id = :uid"),
                 {"ev": True, "uid": uid},

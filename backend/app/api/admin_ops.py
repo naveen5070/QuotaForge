@@ -29,6 +29,7 @@ from app.models import (
     ModelCatalog,
     ModelPricingVersion,
     Organization,
+    OrganizationModelOverride,
     ParticipantProfile,
     Program,
     User,
@@ -82,9 +83,12 @@ def _usd_to_micros(usd: float) -> int:
 
 @router.get("/api-keys")
 def list_admin_api_keys(
+    search: str | None = Query(default=None),
     participant_id: int | None = Query(default=None),
     program_id: int | None = Query(default=None),
     status_filter: str | None = Query(default=None, alias="status"),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
     auth: AuthContext = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> dict:
@@ -99,7 +103,13 @@ def list_admin_api_keys(
         stmt = stmt.where(ApiKey.program_id == program_id)
     if status_filter:
         stmt = stmt.where(ApiKey.status == status_filter)
-    keys = db.scalars(stmt.order_by(ApiKey.created_at.desc()).limit(200)).all()
+    if search and search.strip():
+        like = f"%{search.strip()}%"
+        stmt = stmt.where(or_(ApiKey.name.ilike(like), ApiKey.masked_key.ilike(like)))
+    total = int(db.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
+    keys = db.scalars(
+        stmt.order_by(ApiKey.created_at.desc()).offset((page - 1) * page_size).limit(page_size)
+    ).all()
 
     p_ids = list({k.participant_id for k in keys})
     prog_ids = list({k.program_id for k in keys})
@@ -117,6 +127,9 @@ def list_admin_api_keys(
             prog_names[pr.id] = pr.name
 
     return {
+        "total": total,
+        "page": page,
+        "page_size": page_size,
         "items": [
             {
                 "id": k.id,
@@ -149,8 +162,9 @@ def admin_create_api_key(
     if prof is None or prof.organization_id != auth.organization_id:
         raise HTTPException(status_code=404, detail="Participant not found.")
 
-    settings = get_settings()
-    gen = generate_api_key(settings.operating_mode)
+    org = auth.organization
+    key_mode = "live" if (org and not org.is_demo and org.operating_mode == "live") else "demo"
+    gen = generate_api_key(key_mode)
     expires_at = (
         utcnow() + timedelta(days=payload.expires_in_days)
         if payload.expires_in_days
@@ -172,6 +186,7 @@ def admin_create_api_key(
     db.flush()
     record_audit_event(
         db,
+        organization_id=auth.organization_id,
         actor_user_id=auth.user.id,
         actor_role="admin",
         action="api_key.create_admin",
@@ -206,6 +221,7 @@ def admin_revoke_api_key(
     key.revoked_at = utcnow()
     record_audit_event(
         db,
+        organization_id=auth.organization_id,
         actor_user_id=auth.user.id,
         actor_role="admin",
         action="api_key.revoke_admin",
@@ -233,8 +249,9 @@ def admin_rotate_api_key(
     old_key.status = "revoked"
     old_key.revoked_at = utcnow()
 
-    settings = get_settings()
-    gen = generate_api_key(settings.operating_mode)
+    org = auth.organization
+    key_mode = "live" if (org and not org.is_demo and org.operating_mode == "live") else "demo"
+    gen = generate_api_key(key_mode)
     new_key = ApiKey(
         participant_id=old_key.participant_id,
         program_id=old_key.program_id,
@@ -251,6 +268,7 @@ def admin_rotate_api_key(
     db.flush()
     record_audit_event(
         db,
+        organization_id=auth.organization_id,
         actor_user_id=auth.user.id,
         actor_role="admin",
         action="api_key.rotate_admin",
@@ -270,12 +288,32 @@ def admin_rotate_api_key(
 # ---------------- MODELS & PRICING ----------------
 
 
+class OrgModelOverrideRequest(BaseModel):
+    is_enabled: bool | None = None
+    input_cost_per_million_usd: float | None = Field(default=None, ge=0, le=1000)
+    output_cost_per_million_usd: float | None = Field(default=None, ge=0, le=1000)
+    cached_input_cost_per_million_usd: float | None = Field(default=None, ge=0, le=1000)
+    reasoning_cost_per_million_usd: float | None = Field(default=None, ge=0, le=1000)
+    pricing_source: str | None = Field(default=None, max_length=255)
+    is_verified: bool | None = None
+
+
 @router.get("/models")
 def list_models_and_pricing(
-    _auth: AuthContext = Depends(require_admin),
+    auth: AuthContext = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> dict:
-    models = db.scalars(select(ModelCatalog).order_by(ModelCatalog.provider.asc(), ModelCatalog.model_id.asc())).all()
+    models = db.scalars(
+        select(ModelCatalog).order_by(ModelCatalog.provider.asc(), ModelCatalog.model_id.asc())
+    ).all()
+    overrides = {
+        o.model_id: o
+        for o in db.scalars(
+            select(OrganizationModelOverride).where(
+                OrganizationModelOverride.organization_id == auth.organization_id
+            )
+        ).all()
+    }
     items = []
     for m in models:
         versions = db.scalars(
@@ -284,6 +322,12 @@ def list_models_and_pricing(
             .order_by(ModelPricingVersion.version.desc())
         ).all()
         active = next((v for v in versions if v.is_active), None)
+        ov = overrides.get(m.model_id)
+        effective_enabled = m.is_enabled if (ov is None or ov.is_enabled is None) else (m.is_enabled and ov.is_enabled)
+        has_price_override = ov is not None and (
+            ov.input_cost_per_million_micros is not None
+            or ov.output_cost_per_million_micros is not None
+        )
         items.append(
             {
                 "id": m.id,
@@ -291,31 +335,124 @@ def list_models_and_pricing(
                 "display_name": m.display_name,
                 "provider": m.provider,
                 "description": m.description,
-                "is_enabled": m.is_enabled,
+                "is_enabled": effective_enabled,
+                "global_is_enabled": m.is_enabled,
+                "org_enabled_override": ov.is_enabled if ov else None,
+                "has_org_pricing_override": has_price_override,
+                "can_manage_global": bool(auth.user.is_platform_admin),
                 "is_demo_only": m.is_demo_only,
                 "max_context_tokens": m.max_context_tokens,
                 "supports_reasoning_tokens": m.supports_reasoning_tokens,
                 "active_pricing": {
-                    "id": active.id,
-                    "version": active.version,
-                    "input_cost_per_million_usd": micros_to_usd_str(active.input_cost_per_million_micros),
-                    "output_cost_per_million_usd": micros_to_usd_str(active.output_cost_per_million_micros),
+                    "id": active.id if active else None,
+                    "version": active.version if active else 0,
+                    "input_cost_per_million_usd": micros_to_usd_str(
+                        ov.input_cost_per_million_micros
+                        if (ov and ov.input_cost_per_million_micros is not None)
+                        else (active.input_cost_per_million_micros if active else 0)
+                    ),
+                    "output_cost_per_million_usd": micros_to_usd_str(
+                        ov.output_cost_per_million_micros
+                        if (ov and ov.output_cost_per_million_micros is not None)
+                        else (active.output_cost_per_million_micros if active else 0)
+                    ),
                     "cached_input_cost_per_million_usd": micros_to_usd_str(
-                        active.cached_input_cost_per_million_micros
+                        ov.cached_input_cost_per_million_micros
+                        if (ov and ov.cached_input_cost_per_million_micros is not None)
+                        else (active.cached_input_cost_per_million_micros if active else 0)
                     ),
                     "reasoning_cost_per_million_usd": micros_to_usd_str(
-                        active.reasoning_cost_per_million_micros
+                        ov.reasoning_cost_per_million_micros
+                        if (ov and ov.reasoning_cost_per_million_micros is not None)
+                        else (active.reasoning_cost_per_million_micros if active else 0)
                     ),
-                    "pricing_source": active.pricing_source,
-                    "is_verified": active.is_verified,
-                    "effective_from": active.effective_from.isoformat(),
+                    "pricing_source": (
+                        ov.pricing_source
+                        if (ov and ov.pricing_source)
+                        else (active.pricing_source if active else "")
+                    ),
+                    "is_verified": (
+                        ov.is_verified
+                        if (ov and ov.is_verified is not None)
+                        else (active.is_verified if active else False)
+                    ),
+                    "effective_from": active.effective_from.isoformat() if active else None,
+                    "scope": "organization" if has_price_override else "platform",
                 }
-                if active
+                if (active or has_price_override)
                 else None,
                 "version_count": len(versions),
             }
         )
-    return {"items": items}
+    return {"items": items, "can_manage_global": bool(auth.user.is_platform_admin)}
+
+
+@router.patch("/org-models/{model_id}")
+def update_org_model_override(
+    model_id: str,
+    payload: OrgModelOverrideRequest,
+    auth: AuthContext = Depends(require_admin_csrf),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Update organization-scoped model enablement or pricing override without mutating global catalog."""
+    model = db.scalar(select(ModelCatalog).where(ModelCatalog.model_id == model_id))
+    if model is None:
+        raise HTTPException(status_code=404, detail="Model not found.")
+
+    ov = db.scalar(
+        select(OrganizationModelOverride).where(
+            OrganizationModelOverride.organization_id == auth.organization_id,
+            OrganizationModelOverride.model_id == model_id,
+        )
+    )
+    if ov is None:
+        ov = OrganizationModelOverride(
+            organization_id=auth.organization_id,
+            model_id=model_id,
+        )
+        db.add(ov)
+
+    if payload.is_enabled is not None:
+        ov.is_enabled = payload.is_enabled
+    if payload.input_cost_per_million_usd is not None:
+        ov.input_cost_per_million_micros = _usd_to_micros(payload.input_cost_per_million_usd)
+    if payload.output_cost_per_million_usd is not None:
+        ov.output_cost_per_million_micros = _usd_to_micros(payload.output_cost_per_million_usd)
+    if payload.cached_input_cost_per_million_usd is not None:
+        ov.cached_input_cost_per_million_micros = _usd_to_micros(
+            payload.cached_input_cost_per_million_usd
+        )
+    if payload.reasoning_cost_per_million_usd is not None:
+        ov.reasoning_cost_per_million_micros = _usd_to_micros(
+            payload.reasoning_cost_per_million_usd
+        )
+    if payload.pricing_source is not None:
+        ov.pricing_source = payload.pricing_source.strip()
+    if payload.is_verified is not None:
+        ov.is_verified = payload.is_verified
+
+    record_audit_event(
+        db,
+        organization_id=auth.organization_id,
+        actor_user_id=auth.user.id,
+        actor_role="admin",
+        action="org_model.override",
+        target_type="model",
+        target_id=model.model_id,
+        metadata={
+            "is_enabled": ov.is_enabled,
+            "has_pricing_override": ov.input_cost_per_million_micros is not None,
+        },
+    )
+    db.commit()
+    return {
+        "model_id": model.model_id,
+        "organization_id": auth.organization_id,
+        "is_enabled": m_eff
+        if (m_eff := (model.is_enabled if ov.is_enabled is None else (model.is_enabled and ov.is_enabled)))
+        else False,
+        "org_enabled_override": ov.is_enabled,
+    }
 
 
 @router.patch("/models/{model_id}")
@@ -325,6 +462,12 @@ def update_model(
     auth: AuthContext = Depends(require_admin_csrf),
     db: Session = Depends(get_db),
 ) -> dict:
+    if not auth.user.is_platform_admin:
+        raise HTTPException(
+            status_code=403,
+            detail="Platform administrator privileges are required to modify the global model catalog. "
+            "Use /api/admin/org-models/{model_id} for organization-scoped settings.",
+        )
     model = db.scalar(select(ModelCatalog).where(ModelCatalog.model_id == model_id))
     if model is None:
         raise HTTPException(status_code=404, detail="Model not found.")
@@ -334,9 +477,10 @@ def update_model(
         model.display_name = payload.display_name.strip()
     record_audit_event(
         db,
+        organization_id=auth.organization_id,
         actor_user_id=auth.user.id,
-        actor_role="admin",
-        action="model.update",
+        actor_role="platform_admin",
+        action="model.update_global",
         target_type="model",
         target_id=model.model_id,
         metadata={"is_enabled": model.is_enabled},
@@ -352,6 +496,12 @@ def create_model_pricing_version(
     auth: AuthContext = Depends(require_admin_csrf),
     db: Session = Depends(get_db),
 ) -> dict:
+    if not auth.user.is_platform_admin:
+        raise HTTPException(
+            status_code=403,
+            detail="Platform administrator privileges are required to modify global pricing versions. "
+            "Use /api/admin/org-models/{model_id} for organization-scoped pricing overrides.",
+        )
     model = db.scalar(select(ModelCatalog).where(ModelCatalog.model_id == model_id))
     if model is None:
         raise HTTPException(status_code=404, detail="Model not found.")
@@ -379,9 +529,10 @@ def create_model_pricing_version(
     db.flush()
     record_audit_event(
         db,
+        organization_id=auth.organization_id,
         actor_user_id=auth.user.id,
-        actor_role="admin",
-        action="pricing.create_version",
+        actor_role="platform_admin",
+        action="pricing.create_version_global",
         target_type="model",
         target_id=model.model_id,
         metadata={"version": next_ver, "is_verified": payload.is_verified},
@@ -611,6 +762,7 @@ def resolve_unresolved_entry(
 
     record_audit_event(
         db,
+        organization_id=auth.organization_id,
         actor_user_id=auth.user.id,
         actor_role="admin",
         action="accounting.resolve_unresolved",
@@ -672,26 +824,32 @@ def get_admin_settings(
 ) -> dict:
     settings = get_settings()
     org = db.get(Organization, auth.organization_id) if auth.organization_id else None
+    pool = "simulated" if (org is None or org.is_demo or org.operating_mode == "simulated") else "live"
     acct = (
-        get_or_create_budget_account(db, "organization", org.id)
+        get_or_create_budget_account(db, "organization", org.id, pool=pool)
         if org
         else None
     )
+    sim_acct = get_or_create_budget_account(db, "organization", org.id, pool="simulated") if org else None
+    live_acct = get_or_create_budget_account(db, "organization", org.id, pool="live") if org else None
     return {
         "operating_mode": settings.operating_mode,
         "app_env": settings.app_env,
         "is_demo_mode": settings.is_demo_mode,
-        "live_gemini_configured": bool(settings.gemini_api_key),
+        "live_gemini_configured": bool(settings.gemini_api_key) if settings.allow_host_gemini_key_fallback else False,
         "rate_limit_backend": "redis" if settings.redis_url else "in_memory",
         "organization": {
             "id": org.id if org else None,
             "name": org.name if org else "QuotaForge Org",
             "is_demo": org.is_demo if org else False,
             "operating_mode": org.operating_mode if org else "simulated",
+            "budget_pool": pool,
             "allocated_usd": micros_to_usd_str(acct.allocated_micros) if acct else "0.000000",
             "consumed_usd": micros_to_usd_str(acct.consumed_micros) if acct else "0.000000",
             "reserved_usd": micros_to_usd_str(acct.reserved_micros) if acct else "0.000000",
             "available_usd": micros_to_usd_str(available_micros(acct)) if acct else "0.000000",
+            "simulated_available_usd": micros_to_usd_str(available_micros(sim_acct)) if sim_acct else "0.000000",
+            "live_available_usd": micros_to_usd_str(available_micros(live_acct)) if live_acct else "0.000000",
         },
     }
 
@@ -705,6 +863,7 @@ def adjust_org_budget(
     org = db.get(Organization, auth.organization_id) if auth.organization_id else None
     if org is None:
         raise HTTPException(status_code=404, detail="Organization not found.")
+    pool = "simulated" if (org.is_demo or org.operating_mode == "simulated") else "live"
     try:
         acct = allocate_or_adjust_budget(
             db,
@@ -714,18 +873,20 @@ def adjust_org_budget(
             description=payload.reason.strip(),
             actor_user_id=auth.user.id,
             entry_type="adjustment",
+            pool=pool,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     record_audit_event(
         db,
+        organization_id=auth.organization_id,
         actor_user_id=auth.user.id,
         actor_role="admin",
         action="settings.org_budget_adjust",
         target_type="organization",
         target_id=org.id,
-        metadata={"delta_usd": payload.delta_usd, "reason": payload.reason},
+        metadata={"delta_usd": payload.delta_usd, "reason": payload.reason, "pool": pool},
     )
     db.commit()
     return {
@@ -748,13 +909,15 @@ def reset_demo_data(
     from app.database.seed import seed_demo_database
 
     seed_demo_database(db, force_reset=True)
+    demo_org = db.scalar(select(Organization).where(Organization.is_demo == True).limit(1))  # noqa: E712
     record_audit_event(
         db,
-        actor_user_id=auth.user.id,
+        organization_id=demo_org.id if demo_org else None,
+        actor_user_id=None,  # original demo admin session row was replaced by reset
         actor_role="admin",
         action="demo.reset",
-        target_type="system",
-        target_id="demo",
+        target_type="organization",
+        target_id=demo_org.id if demo_org else "demo",
     )
     db.commit()
     return {"status": "demo_data_reset"}

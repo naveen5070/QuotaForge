@@ -6,7 +6,7 @@ import re
 import secrets
 from datetime import timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, Cookie, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
@@ -280,10 +280,16 @@ def verify_email(
 
     user.email_verified = True
     user.email_verified_at = now
+    mem = db.scalar(
+        select(OrganizationMembership)
+        .where(OrganizationMembership.user_id == user.id, OrganizationMembership.is_active == True)  # noqa: E712
+        .order_by(OrganizationMembership.id.asc())
+    )
     record_audit_event(
         db,
+        organization_id=mem.organization_id if mem else None,
         actor_user_id=user.id,
-        actor_role=user.role,
+        actor_role=mem.role if mem else user.role,
         action="auth.email_verified",
         target_type="user",
         target_id=user.id,
@@ -403,10 +409,16 @@ def reset_password(
         .where(UserSession.user_id == user.id, UserSession.revoked_at.is_(None))
         .values(revoked_at=now)
     )
+    mem = db.scalar(
+        select(OrganizationMembership)
+        .where(OrganizationMembership.user_id == user.id, OrganizationMembership.is_active == True)  # noqa: E712
+        .order_by(OrganizationMembership.id.asc())
+    )
     record_audit_event(
         db,
+        organization_id=mem.organization_id if mem else None,
         actor_user_id=user.id,
-        actor_role=user.role,
+        actor_role=mem.role if mem else user.role,
         action="auth.password_reset",
         target_type="user",
         target_id=user.id,
@@ -518,22 +530,94 @@ def revoke_other_sessions(
 
 @router.get("/dev-inbox")
 def get_dev_email_inbox(
+    request: Request,
     email: str | None = Query(default=None),
+    qf_session: str | None = Cookie(default=None, alias="qf_session"),
     db: Session = Depends(get_db),
 ) -> dict:
-    """Local development/testing email inbox (never available in APP_ENV=production)."""
+    """Local development/testing email inbox.
+
+    Never available in production. Restricted to loopback clients and requires an
+    authenticated session (scoped to that user/org) unless DEV_INBOX_ALLOW_UNAUTH=true
+    is explicitly enabled for isolated local testing.
+    """
     settings = get_settings()
     if not settings.dev_inbox_allowed:
         raise HTTPException(status_code=404, detail="Dev inbox is disabled.")
 
-    stmt = select(LocalEmailMessage).order_by(LocalEmailMessage.created_at.desc()).limit(50)
-    if email and email.strip():
-        stmt = (
-            select(LocalEmailMessage)
-            .where(LocalEmailMessage.to_email == email.strip().lower())
-            .order_by(LocalEmailMessage.created_at.desc())
-            .limit(20)
+    client_host = (request.client.host if request.client else "").lower()
+    if client_host not in ("127.0.0.1", "::1", "localhost", "testclient"):
+        raise HTTPException(status_code=403, detail="Dev inbox is restricted to loopback requests.")
+
+    auth_user: User | None = None
+    auth_org_id: int | None = None
+    if qf_session:
+        token_hash = hash_session_token(qf_session)
+        sess = db.scalar(select(UserSession).where(UserSession.token_hash == token_hash))
+        now = utcnow()
+        if sess is not None and sess.revoked_at is None and (ensure_utc(sess.expires_at) or now) > now:
+            u = db.get(User, sess.user_id)
+            if u is not None and u.is_active:
+                auth_user = u
+                membership = db.scalar(
+                    select(OrganizationMembership)
+                    .where(
+                        OrganizationMembership.user_id == u.id,
+                        OrganizationMembership.is_active == True,  # noqa: E712
+                    )
+                    .order_by(OrganizationMembership.id.asc())
+                )
+                auth_org_id = sess.active_organization_id or (
+                    membership.organization_id if membership else None
+                )
+
+    if auth_user is None and not settings.dev_inbox_allow_unauth:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required to inspect local dev inbox.",
         )
+
+    stmt = select(LocalEmailMessage).order_by(LocalEmailMessage.created_at.desc()).limit(50)
+    if auth_user is not None and not settings.dev_inbox_allow_unauth:
+        if auth_user.role == "admin" and auth_org_id is not None:
+            stmt = (
+                select(LocalEmailMessage)
+                .where(
+                    (LocalEmailMessage.to_email == auth_user.email)
+                    | (LocalEmailMessage.organization_id == auth_org_id)
+                )
+                .order_by(LocalEmailMessage.created_at.desc())
+                .limit(50)
+            )
+        else:
+            stmt = (
+                select(LocalEmailMessage)
+                .where(LocalEmailMessage.to_email == auth_user.email)
+                .order_by(LocalEmailMessage.created_at.desc())
+                .limit(20)
+            )
+
+    if email and email.strip():
+        target = email.strip().lower()
+        if auth_user is not None and not settings.dev_inbox_allow_unauth and target != auth_user.email:
+            # Restrict arbitrary email lookup to the caller's own org messages
+            stmt = (
+                select(LocalEmailMessage)
+                .where(
+                    LocalEmailMessage.to_email == target,
+                    LocalEmailMessage.organization_id == auth_org_id,
+                )
+                .order_by(LocalEmailMessage.created_at.desc())
+                .limit(20)
+            )
+        else:
+            stmt = (
+                select(LocalEmailMessage)
+                .where(LocalEmailMessage.to_email == target)
+                .order_by(LocalEmailMessage.created_at.desc())
+                .limit(20)
+            )
+
     rows = db.scalars(stmt).all()
     return {
         "items": [

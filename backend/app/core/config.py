@@ -74,7 +74,7 @@ class Settings(BaseModel):
         )
     )
     app_base_url: str = Field(
-        default_factory=lambda: os.getenv("APP_BASE_URL", "http://127.0.0.1:3000").rstrip("/")
+        default_factory=lambda: os.getenv("APP_BASE_URL", "http://localhost:3000").rstrip("/")
     )
 
     # Self-service registration & email settings
@@ -82,7 +82,13 @@ class Settings(BaseModel):
         default_factory=lambda: os.getenv("ALLOW_SELF_REGISTRATION", "true").lower() == "true"
     )
     enable_dev_email_inbox: bool = Field(
-        default_factory=lambda: os.getenv("ENABLE_DEV_EMAIL_INBOX", "true").lower() == "true"
+        default_factory=lambda: os.getenv("ENABLE_DEV_EMAIL_INBOX", "false").lower() == "true"
+    )
+    dev_inbox_allow_unauth: bool = Field(
+        default_factory=lambda: os.getenv("DEV_INBOX_ALLOW_UNAUTH", "false").lower() == "true"
+    )
+    allow_host_gemini_key_fallback: bool = Field(
+        default_factory=lambda: os.getenv("ALLOW_HOST_GEMINI_KEY_FALLBACK", "false").lower() == "true"
     )
     smtp_host: str = Field(default_factory=lambda: os.getenv("SMTP_HOST", ""))
     smtp_port: int = Field(default_factory=lambda: int(os.getenv("SMTP_PORT", "587")))

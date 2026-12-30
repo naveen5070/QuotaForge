@@ -60,10 +60,13 @@ class GeminiProvider(BaseProvider):
         self, request: NormalizedChatRequest, *, api_key_override: str | None = None
     ) -> NormalizedChatResponse:
         settings = get_settings()
-        api_key = api_key_override or settings.gemini_api_key
+        api_key = (api_key_override or "").strip()
+        if not api_key and settings.allow_host_gemini_key_fallback:
+            api_key = settings.gemini_api_key.strip()
         if not api_key:
             raise ProviderError(
-                "Live Gemini provider is not configured for this organization.",
+                "Live Gemini provider credentials are not configured for this organization. "
+                "Add an authorized Gemini API key in Organization Settings before making live requests.",
                 code="provider_not_configured",
                 http_status=503,
                 uncertain_outcome=False,
