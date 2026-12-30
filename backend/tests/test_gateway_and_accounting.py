@@ -363,7 +363,7 @@ def test_concurrent_reservations_prevent_overspend(test_db_session_factory) -> N
         assert pv is not None
         pv_id = pv.id
 
-    def try_reserve(idx: int) -> bool:
+    def try_reserve(idx: int) -> tuple[int, bool]:
         with test_db_session_factory() as db:
             try:
                 reserve_budget_atomic(
@@ -377,15 +377,16 @@ def test_concurrent_reservations_prevent_overspend(test_db_session_factory) -> N
                     amount_micros=400,
                     model_id="demo-chat",
                 )
-                return True
+                return idx, True
             except InsufficientBudgetError:
-                return False
+                return idx, False
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(try_reserve, range(8)))
 
     # 1000 micros available, each reservation is 400 -> at most 2 can succeed!
-    assert sum(1 for r in results if r) == 2
+    winning_ids = [f"conc_req_{idx}" for idx, ok in results if ok]
+    assert len(winning_ids) == 2
 
     with test_db_session_factory() as db:
         acct = db.scalar(
@@ -395,9 +396,9 @@ def test_concurrent_reservations_prevent_overspend(test_db_session_factory) -> N
         )
         assert acct is not None
         assert acct.consumed_micros + acct.reserved_micros <= acct.allocated_micros
-        # Idempotent double-settlement check
-        s1 = settle_reservation(db, request_id="conc_req_0", actual_cost_micros=250, model_id="demo-chat")
-        s2 = settle_reservation(db, request_id="conc_req_0", actual_cost_micros=250, model_id="demo-chat")
+        # Idempotent double-settlement check on an actually successful reservation
+        s1 = settle_reservation(db, request_id=winning_ids[0], actual_cost_micros=250, model_id="demo-chat")
+        s2 = settle_reservation(db, request_id=winning_ids[0], actual_cost_micros=250, model_id="demo-chat")
         assert s1 is not None and s2 is not None
         assert s1.settled_micros == 250
         assert available_micros(acct) >= 0

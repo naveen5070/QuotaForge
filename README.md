@@ -164,6 +164,8 @@ bash scripts/setup.sh
 
 ## Live Gemini Configuration
 
+> **Verification Note:** Live upstream calls to the Google Gemini API have **not** been executed against a paid key; `GeminiProvider` is currently verified against the official `v1beta/models/{model}:generateContent` REST specification and mocked `httpx` unit tests.
+
 1. Set `OPERATING_MODE=live` and `APP_ENV=development` (or `production` with strong `SESSION_SECRET_KEY` and `API_KEY_PEPPER`).
 2. Set `GEMINI_API_KEY=<your-google-ai-studio-key>` in `.env` (read exclusively by the backend).
 3. In Admin → **Models and Pricing**, configure verified per-million-token pricing for `gemini-2.5-flash` / `gemini-2.5-pro` and check **Mark pricing as verified**.
@@ -196,3 +198,12 @@ cd frontend && npm test && npm run build
 ## License
 
 MIT License — see [LICENSE](LICENSE).
+
+## Author
+
+Jillella Naveen Kumar Reddy  
+GitHub: https://github.com/naveen5070
+
+## Development
+
+Built using AI-assisted development tools for implementation, testing and debugging.

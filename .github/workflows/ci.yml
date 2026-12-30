@@ -43,7 +43,7 @@ jobs:
         run: pip install -r requirements.txt
       - name: Lint backend with ruff
         working-directory: backend
-        run: ruff check app tests
+        run: python -m ruff check app tests
       - name: Check migrations against PostgreSQL
         working-directory: backend
         env:
@@ -56,7 +56,7 @@ jobs:
           APP_ENV: demo
           TEST_DATABASE_URL: postgresql+psycopg://quotaforge:quotaforge@localhost:5432/quotaforge_test
           REDIS_URL: redis://localhost:6379/0
-        run: pytest -v
+        run: python -m pytest -v
 
   frontend:
     runs-on: ubuntu-latest

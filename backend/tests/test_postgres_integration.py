@@ -59,7 +59,7 @@ def test_postgres_concurrent_reservations_and_settlements(pg_session_factory) ->
         assert pv is not None
         pv_id = pv.id
 
-    def try_reserve(idx: int) -> bool:
+    def try_reserve(idx: int) -> tuple[int, bool]:
         with pg_session_factory() as db:
             try:
                 reserve_budget_atomic(
@@ -74,27 +74,27 @@ def test_postgres_concurrent_reservations_and_settlements(pg_session_factory) ->
                     model_id="demo-chat",
                     program_max_daily_cost_micros=1000,
                 )
-                return True
+                return idx, True
             except InsufficientBudgetError:
-                return False
+                return idx, False
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(try_reserve, range(8)))
 
-    assert sum(1 for r in results if r) == 2
+    winning_ids = [f"pg_conc_{idx}" for idx, ok in results if ok]
+    assert len(winning_ids) == 2
+    target_req_id = winning_ids[0]
 
-    # Simultaneous settlement + release race on pg_conc_0: only ONE can win
-    winners = []
-
+    # Simultaneous settlement + release race on an actually successful reservation: only ONE can win
     def race_settle_or_release(mode: str) -> str:
         with pg_session_factory() as db:
             if mode == "settle":
                 res = settle_reservation(
-                    db, request_id="pg_conc_0", actual_cost_micros=250, model_id="demo-chat"
+                    db, request_id=target_req_id, actual_cost_micros=250, model_id="demo-chat"
                 )
             else:
                 res = release_reservation(
-                    db, request_id="pg_conc_0", model_id="demo-chat", reason="race_test"
+                    db, request_id=target_req_id, model_id="demo-chat", reason="race_test"
                 )
             return res.status if res else "none"
 
