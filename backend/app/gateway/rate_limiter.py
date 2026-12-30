@@ -169,5 +169,14 @@ class RateLimiterService:
     def reset_memory(self) -> None:
         _MEMORY_LIMITER.reset()
 
+    def reset_all(self) -> None:
+        _MEMORY_LIMITER.reset()
+        client = _get_redis_client()
+        if client is not None:
+            try:
+                client.flushdb()
+            except Exception:
+                pass
+
 
 rate_limiter = RateLimiterService()

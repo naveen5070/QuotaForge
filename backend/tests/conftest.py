@@ -93,7 +93,7 @@ def db_session(test_db_session_factory) -> Generator[Session, None, None]:
 
 @pytest.fixture()
 def client(test_db_session_factory) -> Generator[SyncASGIClient, None, None]:
-    rate_limiter.reset_memory()
+    rate_limiter.reset_all()
     get_settings.cache_clear()
     app = create_app()
 
@@ -108,7 +108,7 @@ def client(test_db_session_factory) -> Generator[SyncASGIClient, None, None]:
     finally:
         c.close()
         app.dependency_overrides.clear()
-        rate_limiter.reset_memory()
+        rate_limiter.reset_all()
 
 
 def login_as_admin(client: SyncASGIClient) -> str:
