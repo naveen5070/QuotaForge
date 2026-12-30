@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import {
   CheckCircle2,
   Circle,
@@ -13,13 +13,24 @@ import {
 } from "lucide-react";
 import { apiFetch } from "../../services/api";
 import { useAuth } from "../../hooks/useAuth";
+import { LoadingState } from "../../components/UiPrimitives";
 
 export function AdminOnboarding() {
-  const { user, refreshMe } = useAuth();
+  const { user, devInboxEnabled, refreshMe } = useAuth();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [state, setState] = useState(null);
   const [programs, setPrograms] = useState([]);
+  const [catalogModels, setCatalogModels] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [activeStep, setActiveStep] = useState(1);
+  const initialStepParam = Number(searchParams.get("step") || 0);
+  const [activeStep, setActiveStepState] = useState(
+    initialStepParam >= 1 && initialStepParam <= 6 ? initialStepParam : 1
+  );
+  const [stepInitialized, setStepInitialized] = useState(initialStepParam >= 1 && initialStepParam <= 6);
+  const setActiveStep = (step) => {
+    setActiveStepState(step);
+    setSearchParams({ step: String(step) }, { replace: true });
+  };
   const [feedback, setFeedback] = useState("");
   const [error, setError] = useState("");
 
@@ -50,18 +61,24 @@ export function AdminOnboarding() {
   const loadOnboarding = async () => {
     setLoading(true);
     try {
-      const [ob, progRes] = await Promise.all([
+      const [ob, progRes, modelsRes] = await Promise.all([
         apiFetch("/api/admin/onboarding"),
         apiFetch("/api/admin/programs"),
+        apiFetch("/api/admin/models"),
       ]);
       const progList = Array.isArray(progRes) ? progRes : progRes.items || [];
       setState(ob);
       setPrograms(progList);
+      setCatalogModels(modelsRes?.items || []);
       setOrgName(ob.organization.name || "");
       setIntendedUse(ob.organization.intended_use || "hackathon");
       setExpectedParticipants(ob.organization.expected_participants || 50);
       setTimezone(ob.organization.timezone || "UTC");
       setOperatingMode(ob.organization.operating_mode || "simulated");
+      if (!stepInitialized && ob.organization.onboarding_step >= 1 && ob.organization.onboarding_step <= 6) {
+        setActiveStepState(ob.organization.onboarding_step);
+        setStepInitialized(true);
+      }
       if (progList.length > 0 && !inviteProgramId) {
         setInviteProgramId(String(progList[0].id));
       }
@@ -92,8 +109,9 @@ export function AdminOnboarding() {
   };
 
   if (loading && !state) {
-    return <div className="p-6 text-sm text-slate-500">Loading onboarding wizard...</div>;
+    return <LoadingState message="Loading onboarding wizard..." />;
   }
+  const simModelIds = catalogModels.filter((m) => m.provider === "demo" && m.is_enabled).map((m) => m.model_id);
 
   const rawChecklist = state?.checklist || {};
   const checklist = [
@@ -128,11 +146,17 @@ export function AdminOnboarding() {
 
       {!user?.email_verified && (
         <div className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
-          Your email address is not yet verified. Check your inbox (or{" "}
-          <Link to="/dev-inbox" className="font-semibold underline">
-            local test inbox
-          </Link>
-          ) or{" "}
+          Your email address is not yet verified. Check your inbox
+          {devInboxEnabled ? (
+            <>
+              {" "}(or{" "}
+              <Link to="/dev-inbox" className="font-semibold underline">
+                local test inbox
+              </Link>
+              )
+            </>
+          ) : null}{" "}
+          or{" "}
           <button
             type="button"
             onClick={() =>
@@ -387,15 +411,24 @@ export function AdminOnboarding() {
                   </p>
                   <p className="mt-1">
                     No external provider credentials are needed. Supported simulated models:{" "}
-                    <code>demo-chat</code> and <code>demo-pro</code>.
+                    {simModelIds.length > 0 ? simModelIds.join(", ") : "demo-chat, demo-fast, demo-reasoner"}.
                   </p>
-                  <button
-                    type="button"
-                    onClick={() => setActiveStep(4)}
-                    className="mt-3 rounded-md bg-emerald-600 px-4 py-2 font-semibold text-white hover:bg-emerald-700"
-                  >
-                    Continue to Create Program
-                  </button>
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setActiveStep(2)}
+                      className="rounded-md border border-slate-300 px-3 py-2 font-medium hover:bg-slate-100 dark:border-slate-700"
+                    >
+                      Back
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveStep(4)}
+                      className="rounded-md bg-emerald-600 px-4 py-2 font-semibold text-white hover:bg-emerald-700"
+                    >
+                      Continue to Create Program
+                    </button>
+                  </div>
                 </div>
               ) : (
                 <div className="space-y-4">
@@ -511,8 +544,11 @@ export function AdminOnboarding() {
                         max_daily_cost_usd: Number(dailyBudget),
                         allowed_models:
                           operatingMode === "simulated"
-                            ? ["demo-chat", "demo-pro"]
+                            ? simModelIds.length > 0
+                              ? simModelIds
+                              : ["demo-chat", "demo-fast", "demo-reasoner"]
                             : [defaultModel],
+                        auto_fund_simulated: operatingMode === "simulated",
                         rpm_limit: 30,
                         tpm_limit: 60000,
                         max_output_tokens: 1024,
@@ -582,12 +618,21 @@ export function AdminOnboarding() {
                   />
                 </div>
               </div>
-              <button
-                type="submit"
-                className="rounded-md bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
-              >
-                Create Program & Continue
-              </button>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => setActiveStep(3)}
+                  className="rounded-md border border-slate-300 px-3 py-2 text-xs font-medium hover:bg-slate-50 dark:border-slate-700"
+                >
+                  Back
+                </button>
+                <button
+                  type="submit"
+                  className="rounded-md bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
+                >
+                  Create Program & Continue
+                </button>
+              </div>
             </form>
           )}
 
@@ -689,7 +734,7 @@ export function AdminOnboarding() {
               </div>
               <p className="text-xs text-slate-600 dark:text-slate-300">
                 Participants join via their invitation link, generate their own scoped{" "}
-                <code>qf_live_...</code> key, and test requests in the Playground or via{" "}
+                <code>{operatingMode === "simulated" ? "qf_demo_..." : "qf_live_..."}</code> key, and test requests in the Playground or via{" "}
                 <code>POST /v1/chat/completions</code>.
               </p>
               {lastInviteUrl && (
@@ -699,6 +744,13 @@ export function AdminOnboarding() {
                 </div>
               )}
               <div className="flex flex-wrap gap-3">
+                <button
+                  type="button"
+                  onClick={() => setActiveStep(5)}
+                  className="rounded-md border border-slate-300 px-3 py-2 text-xs font-medium hover:bg-slate-50 dark:border-slate-700"
+                >
+                  Back
+                </button>
                 <Link
                   to="/admin/invitations"
                   className="rounded-md border border-slate-300 px-4 py-2 text-xs font-semibold hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"

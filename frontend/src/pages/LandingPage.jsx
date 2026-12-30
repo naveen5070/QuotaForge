@@ -26,7 +26,7 @@ const FAQS = [
   },
   {
     q: "How do participants join an organization?",
-    a: "Administrators issue single-use, time-limited participant invitations or bulk CSV imports. Participants accept their invitation, set a password, and generate scoped qf_live_ API keys.",
+    a: "Administrators issue single-use, time-limited participant invitations or bulk CSV imports. Participants accept their invitation, set a password, and generate scoped API keys.",
   },
   {
     q: "How are overspends prevented under concurrent load?",
@@ -89,6 +89,7 @@ export function LandingPage() {
               href="https://github.com/naveen5070/QuotaForge"
               target="_blank"
               rel="noreferrer"
+              aria-label="QuotaForge on GitHub"
               className="inline-flex items-center gap-1.5 text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white"
             >
               <Github className="h-4 w-4" />
@@ -133,48 +134,49 @@ export function LandingPage() {
             </div>
           )}
 
-          <div className="mt-8 flex flex-wrap gap-3">
-            {allowSelfRegistration && (
-              <Link
-                to="/register"
-                className="inline-flex items-center gap-2 rounded-md bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-emerald-700"
-              >
-                Get Started Free
-                <ArrowRight className="h-4 w-4" />
+          <div className="mt-8 flex flex-col gap-3">
+            <div className="flex flex-wrap items-center gap-3">
+              {allowSelfRegistration && (
+                <Link
+                  to="/register"
+                  className="inline-flex items-center gap-2 rounded-md bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-emerald-700"
+                >
+                  Get Started Free
+                  <ArrowRight className="h-4 w-4" />
+                </Link>
+              )}
+              {isDemoMode && (
+                <>
+                  <button
+                    onClick={() => handleDemoEnter("admin")}
+                    disabled={Boolean(busyRole)}
+                    className="inline-flex items-center gap-2 rounded-md border border-emerald-300 bg-emerald-50 px-4 py-2.5 text-sm font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300"
+                  >
+                    {busyRole === "admin" ? "Starting..." : "Explore Admin Demo"}
+                  </button>
+                  <button
+                    onClick={() => handleDemoEnter("participant")}
+                    disabled={Boolean(busyRole)}
+                    className="inline-flex items-center gap-2 rounded-md border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800"
+                  >
+                    {busyRole === "participant" ? "Starting..." : "Explore Participant Demo"}
+                  </button>
+                </>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-4 text-xs text-slate-500 dark:text-slate-400">
+              <Link to="/login" className="font-medium text-emerald-700 hover:underline dark:text-emerald-400">
+                Already have an account? Sign in
               </Link>
-            )}
-            <Link
-              to="/login"
-              className="inline-flex items-center gap-2 rounded-md border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-800 shadow-sm hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800"
-            >
-              Sign In
-            </Link>
-            {isDemoMode && (
-              <>
-                <button
-                  onClick={() => handleDemoEnter("admin")}
-                  disabled={Boolean(busyRole)}
-                  className="inline-flex items-center gap-2 rounded-md border border-emerald-300 bg-emerald-50 px-4 py-2.5 text-sm font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300"
-                >
-                  {busyRole === "admin" ? "Starting..." : "Explore Admin Demo"}
-                </button>
-                <button
-                  onClick={() => handleDemoEnter("participant")}
-                  disabled={Boolean(busyRole)}
-                  className="inline-flex items-center gap-2 rounded-md border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800"
-                >
-                  {busyRole === "participant" ? "Starting..." : "Explore Participant Demo"}
-                </button>
-              </>
-            )}
-            <a
-              href="http://localhost:8000/docs"
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-2 rounded-md border border-slate-200 px-4 py-2.5 text-sm font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-900"
-            >
-              Documentation (/docs)
-            </a>
+              <a
+                href="/api/docs"
+                target="_blank"
+                rel="noreferrer"
+                className="font-medium hover:text-slate-900 hover:underline dark:hover:text-white"
+              >
+                API Docs
+              </a>
+            </div>
           </div>
         </div>
 

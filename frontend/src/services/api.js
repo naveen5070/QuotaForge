@@ -23,12 +23,22 @@ export async function apiFetch(path, options = {}) {
     headers.set("X-CSRF-Token", _csrfToken);
   }
 
-  const res = await fetch(path, {
-    ...options,
-    method,
-    headers,
-    credentials: "include",
-  });
+  let res;
+  try {
+    res = await fetch(path, {
+      ...options,
+      method,
+      headers,
+      credentials: "include",
+    });
+  } catch {
+    const netErr = new Error(
+      "Cannot reach the QuotaForge API server. Make sure the backend is running on localhost:8000 and try again."
+    );
+    netErr.status = 0;
+    netErr.code = "network_error";
+    throw netErr;
+  }
 
   if (!res.ok) {
     let errMsg = `Request failed (${res.status})`;
@@ -41,6 +51,18 @@ export async function apiFetch(path, options = {}) {
       } else if (data?.detail?.message) {
         errMsg = data.detail.message;
         errCode = data.detail.code || errCode;
+      } else if (Array.isArray(data?.detail) && data.detail.length > 0) {
+        // Format FastAPI / Pydantic 422 validation errors cleanly
+        errMsg = data.detail
+          .map((item) => {
+            const loc = Array.isArray(item.loc)
+              ? item.loc.filter((p) => p !== "body").join(".")
+              : "";
+            const msg = item.msg || "Invalid value";
+            return loc ? `${loc}: ${msg}` : msg;
+          })
+          .join(" ");
+        errCode = "validation_error";
       } else if (typeof data?.detail === "string") {
         errMsg = data.detail;
       }

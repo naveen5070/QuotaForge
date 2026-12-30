@@ -116,13 +116,29 @@ export function AdminParticipants() {
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <a
-            href="/api/admin/participants/export.csv"
+          <button
+            type="button"
+            onClick={async () => {
+              try {
+                const csvText = await apiFetch("/api/admin/participants/export.csv");
+                const blob = new Blob([csvText], { type: "text/csv;charset=utf-8;" });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement("a");
+                a.href = url;
+                a.download = "quotaforge-participants-export.csv";
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+                URL.revokeObjectURL(url);
+              } catch {
+                // Error surfaced by API
+              }
+            }}
             className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-2 text-xs font-medium hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900"
           >
             <Download className="h-3.5 w-3.5" />
             Export CSV
-          </a>
+          </button>
           <button
             onClick={() => {
               setCsvOpen(true);

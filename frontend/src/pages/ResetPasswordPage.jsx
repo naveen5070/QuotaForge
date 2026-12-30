@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { CheckCircle2, Eye, EyeOff } from "lucide-react";
+import { ArrowLeft, CheckCircle2, Eye, EyeOff } from "lucide-react";
 import { Logo } from "../components/Logo";
 import { apiFetch } from "../services/api";
 
@@ -109,6 +109,7 @@ export function ResetPasswordPage() {
                 <button
                   type="button"
                   onClick={() => setShowPassword(!showPassword)}
+                  aria-label={showPassword ? "Hide password" : "Show password"}
                   className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-600"
                 >
                   {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
@@ -138,6 +139,15 @@ export function ResetPasswordPage() {
             >
               {loading ? "Updating password..." : "Reset password"}
             </button>
+            <div className="pt-2 text-center">
+              <Link
+                to="/login"
+                className="inline-flex items-center gap-1 text-xs font-medium text-emerald-600 hover:underline"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                Back to sign in
+              </Link>
+            </div>
           </form>
         )}
       </div>

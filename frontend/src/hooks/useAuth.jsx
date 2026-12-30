@@ -5,10 +5,11 @@ const AuthContext = createContext(null);
 
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
-  const [operatingMode, setOperatingMode] = useState("demo");
-  const [isDemoMode, setIsDemoMode] = useState(true);
+  const [operatingMode, setOperatingMode] = useState("unknown");
+  const [isDemoMode, setIsDemoMode] = useState(false);
   const [allowSelfRegistration, setAllowSelfRegistration] = useState(true);
   const [devInboxEnabled, setDevInboxEnabled] = useState(false);
+  const [backendOffline, setBackendOffline] = useState(false);
   const [loading, setLoading] = useState(true);
   const [darkMode, setDarkMode] = useState(() => localStorage.getItem("qf_dark") === "true");
 
@@ -17,16 +18,31 @@ export function AuthProvider({ children }) {
     localStorage.setItem("qf_dark", String(darkMode));
   }, [darkMode]);
 
+  const applyAuthPayload = (data) => {
+    setUser(data.user || null);
+    setCsrfToken(data.csrf_token || "");
+    setOperatingMode(data.operating_mode || "demo");
+    setIsDemoMode(Boolean(data.is_demo_mode));
+    if (data.allow_self_registration !== undefined) {
+      setAllowSelfRegistration(Boolean(data.allow_self_registration));
+    }
+    if (data.dev_inbox_enabled !== undefined) {
+      setDevInboxEnabled(Boolean(data.dev_inbox_enabled));
+    }
+  };
+
   const refreshMe = async () => {
     try {
       const data = await apiFetch("/api/auth/session");
-      setUser(data.authenticated ? data.user : null);
-      setCsrfToken(data.csrf_token || "");
-      setOperatingMode(data.operating_mode);
-      setIsDemoMode(data.is_demo_mode);
-      setAllowSelfRegistration(data.allow_self_registration ?? true);
-      setDevInboxEnabled(Boolean(data.dev_inbox_enabled));
-    } catch {
+      setBackendOffline(false);
+      applyAuthPayload({
+        ...data,
+        user: data.authenticated ? data.user : null,
+      });
+    } catch (err) {
+      if (err.code === "network_error") {
+        setBackendOffline(true);
+      }
       setUser(null);
       setCsrfToken("");
     } finally {
@@ -43,10 +59,8 @@ export function AuthProvider({ children }) {
       method: "POST",
       body: JSON.stringify({ email, password }),
     });
-    setUser(data.user);
-    setCsrfToken(data.csrf_token);
-    setOperatingMode(data.operating_mode);
-    setIsDemoMode(data.is_demo_mode);
+    setBackendOffline(false);
+    applyAuthPayload(data);
     return data.user;
   };
 
@@ -55,10 +69,8 @@ export function AuthProvider({ children }) {
       method: "POST",
       body: JSON.stringify({ role }),
     });
-    setUser(data.user);
-    setCsrfToken(data.csrf_token);
-    setOperatingMode(data.operating_mode);
-    setIsDemoMode(data.is_demo_mode);
+    setBackendOffline(false);
+    applyAuthPayload(data);
     return data.user;
   };
 
@@ -67,11 +79,18 @@ export function AuthProvider({ children }) {
       method: "POST",
       body: JSON.stringify(payload),
     });
-    setUser(data.user);
-    setCsrfToken(data.csrf_token);
-    setOperatingMode(data.operating_mode);
-    setIsDemoMode(data.is_demo_mode);
+    setBackendOffline(false);
+    applyAuthPayload(data);
     return data;
+  };
+
+  const switchOrganization = async (organizationId) => {
+    const data = await apiFetch("/api/auth/switch-organization", {
+      method: "POST",
+      body: JSON.stringify({ organization_id: organizationId }),
+    });
+    applyAuthPayload(data);
+    return data.user;
   };
 
   const logout = async () => {
@@ -92,12 +111,14 @@ export function AuthProvider({ children }) {
         isDemoMode,
         allowSelfRegistration,
         devInboxEnabled,
+        backendOffline,
         loading,
         darkMode,
         setDarkMode,
         login,
         demoLogin,
         registerOrganization,
+        switchOrganization,
         logout,
         refreshMe,
       }}

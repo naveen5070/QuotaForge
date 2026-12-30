@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Calculator } from "lucide-react";
+import { InlineAlert } from "../../components/UiPrimitives";
 import { apiFetch } from "../../services/api";
 
 export function AdminSimulator() {
@@ -147,9 +148,16 @@ export function AdminSimulator() {
 
         <div className="rounded-lg border border-slate-200 bg-white p-5 text-xs shadow-sm dark:border-slate-800 dark:bg-slate-900">
           <h2 className="text-sm font-semibold">Simulation Output (Estimate)</h2>
+          {simMut.error && (
+            <div className="mt-3">
+              <InlineAlert type="warning" message={simMut.error.message} />
+            </div>
+          )}
           {!res ? (
             <p className="mt-3 text-slate-500">
-              Configure parameters and click Run Simulation to project hackathon spend.
+              {simMut.error
+                ? "Select a model with verified pricing or configure pricing under Models & Pricing."
+                : "Configure parameters and click Run Simulation to project hackathon spend."}
             </p>
           ) : res.error ? (
             <p className="mt-3 text-rose-600">{res.error}</p>

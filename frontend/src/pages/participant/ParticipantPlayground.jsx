@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Play } from "lucide-react";
 import { apiFetch } from "../../services/api";
@@ -6,8 +6,9 @@ import { LoadingState } from "../../components/UiPrimitives";
 
 export function ParticipantPlayground() {
   const qc = useQueryClient();
-  const [apiKey, setApiKey] = useState(() => sessionStorage.getItem("qf_playground_key") || "");
-  const [model, setModel] = useState("demo-chat");
+  // QF-P2-14: Keep participant API key strictly in React memory (never sessionStorage)
+  const [apiKey, setApiKey] = useState("");
+  const [model, setModel] = useState("");
   const [systemInstruction, setSystemInstruction] = useState("You are a concise AI assistant.");
   const [userMessage, setUserMessage] = useState("Explain retrieval augmented generation.");
   const [temperature, setTemperature] = useState("0.7");
@@ -17,6 +18,13 @@ export function ParticipantPlayground() {
     queryKey: ["participant-overview"],
     queryFn: () => apiFetch("/api/participant/overview"),
   });
+
+  useEffect(() => {
+    const firstModel = overview?.allowed_models?.[0]?.model_id;
+    if (firstModel && !model) {
+      setModel(firstModel);
+    }
+  }, [overview, model]);
 
   const runMut = useMutation({
     mutationFn: (payload) =>
@@ -48,7 +56,6 @@ export function ParticipantPlayground() {
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            sessionStorage.setItem("qf_playground_key", apiKey);
             runMut.mutate({
               api_key: apiKey,
               model,

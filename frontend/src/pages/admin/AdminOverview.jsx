@@ -26,7 +26,7 @@ import {
   Wallet,
 } from "lucide-react";
 import { apiFetch } from "../../services/api";
-import { ErrorState, LoadingState, StatCard } from "../../components/UiPrimitives";
+import { EmptyState, ErrorState, LoadingState, StatCard } from "../../components/UiPrimitives";
 
 const PIE_COLORS = ["#10B981", "#0EA5E9", "#F59E0B", "#EF4444", "#8B5CF6", "#64748B"];
 
@@ -185,7 +185,7 @@ export function AdminOverview() {
         </div>
       )}
 
-      {/* 15 KPI Cards */}
+      {/* 10 Summary KPI Cards */}
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
         <StatCard
           label="Participants"
@@ -210,12 +210,22 @@ export function AdminOverview() {
         <StatCard
           label="Input / Output Tokens"
           value={`${(kpis.total_input_tokens / 1000).toFixed(1)}k / ${(kpis.total_output_tokens / 1000).toFixed(1)}k`}
-          subtext="Exact recorded usage"
+          subtext={
+            data.organization_is_demo || data.organization_operating_mode === "simulated"
+              ? "Simulated token counts"
+              : "Exact recorded usage"
+          }
         />
         <StatCard
           label="Estimated Model Cost"
           value={`$${Number(kpis.total_estimated_cost_usd || 0).toFixed(4)}`}
-          subtext={data.is_demo_mode ? "Simulated demo cost" : "Live estimated cost"}
+          subtext={
+            data.organization_is_demo
+              ? "Synthetic demo cost"
+              : data.organization_operating_mode === "simulated"
+              ? "Simulated cost (no real charge)"
+              : "Live estimated cost"
+          }
           icon={Coins}
           accent="amber"
         />
@@ -227,7 +237,7 @@ export function AdminOverview() {
         <StatCard
           label="Remaining Org Budget"
           value={`$${Number(kpis.remaining_org_budget_usd || 0).toFixed(2)}`}
-          subtext="Available org headroom"
+          subtext={`${data.budget_pool === "live" ? "Live" : "Simulated"} pool headroom`}
           icon={Wallet}
           accent="emerald"
         />
@@ -244,27 +254,35 @@ export function AdminOverview() {
         />
         <StatCard
           label="Latency (Avg / P95)"
-          value={`${kpis.avg_latency_ms}ms / ${kpis.p95_latency_ms}ms`}
-          subtext="Gateway + provider"
+          value={
+            kpis.completed_latency_sample_count > 0
+              ? `${kpis.completed_avg_latency_ms}ms / ${kpis.completed_p95_latency_ms}ms`
+              : "—"
+          }
+          subtext={
+            kpis.timeout_count > 0
+              ? `Completed calls (${kpis.timeout_count} timeout/unresolved excl.; all avg ${kpis.avg_latency_ms}ms)`
+              : "Completed gateway + provider"
+          }
           icon={Clock}
         />
       </div>
 
       {/* 8 Interactive Charts */}
       <div className="grid gap-6 lg:grid-cols-2">
-        <ChartCard title="1. Requests Over Time">
+        <ChartCard title="1. Requests Over Time" isEmpty={charts.requests_over_time.length === 0}>
           <ResponsiveContainer width="100%" height={240}>
             <AreaChart data={charts.requests_over_time}>
               <CartesianGrid strokeDasharray="3 3" stroke="#33415533" />
               <XAxis dataKey="date" tick={{ fontSize: 11 }} />
               <YAxis tick={{ fontSize: 11 }} />
               <Tooltip />
-              <Area type="monotone" dataKey="requests" stroke="#10B981" fill="#10B98133" />
+              <Area type="monotone" dataKey="requests" stroke="#10B981" fill="#10B98133" isAnimationActive={false} />
             </AreaChart>
           </ResponsiveContainer>
         </ChartCard>
 
-        <ChartCard title="2. Input vs Output Token Consumption">
+        <ChartCard title="2. Input vs Output Token Consumption" isEmpty={charts.tokens_over_time.length === 0}>
           <ResponsiveContainer width="100%" height={240}>
             <BarChart data={charts.tokens_over_time}>
               <CartesianGrid strokeDasharray="3 3" stroke="#33415533" />
@@ -272,25 +290,25 @@ export function AdminOverview() {
               <YAxis tick={{ fontSize: 11 }} />
               <Tooltip />
               <Legend />
-              <Bar dataKey="input_tokens" name="Input Tokens" fill="#0EA5E9" />
-              <Bar dataKey="output_tokens" name="Output Tokens" fill="#10B981" />
+              <Bar dataKey="input_tokens" name="Input Tokens" fill="#0EA5E9" isAnimationActive={false} />
+              <Bar dataKey="output_tokens" name="Output Tokens" fill="#10B981" isAnimationActive={false} />
             </BarChart>
           </ResponsiveContainer>
         </ChartCard>
 
-        <ChartCard title="3. Estimated Cost Over Time (USD)">
+        <ChartCard title="3. Estimated Cost Over Time (USD)" isEmpty={charts.cost_over_time.length === 0}>
           <ResponsiveContainer width="100%" height={240}>
             <AreaChart data={charts.cost_over_time}>
               <CartesianGrid strokeDasharray="3 3" stroke="#33415533" />
               <XAxis dataKey="date" tick={{ fontSize: 11 }} />
               <YAxis tick={{ fontSize: 11 }} />
               <Tooltip />
-              <Area type="monotone" dataKey="cost_usd" name="Cost (USD)" stroke="#F59E0B" fill="#F59E0B33" />
+              <Area type="monotone" dataKey="cost_usd" name="Cost (USD)" stroke="#F59E0B" fill="#F59E0B33" isAnimationActive={false} />
             </AreaChart>
           </ResponsiveContainer>
         </ChartCard>
 
-        <ChartCard title="4. Model Usage Distribution">
+        <ChartCard title="4. Model Usage Distribution" isEmpty={charts.model_distribution.length === 0}>
           <ResponsiveContainer width="100%" height={240}>
             <PieChart>
               <Pie
@@ -299,8 +317,9 @@ export function AdminOverview() {
                 nameKey="model"
                 cx="50%"
                 cy="50%"
-                outerRadius={80}
-                label
+                outerRadius={72}
+                isAnimationActive={false}
+                label={({ name, value }) => `${name}: ${value}`}
               >
                 {charts.model_distribution.map((_, idx) => (
                   <Cell key={idx} fill={PIE_COLORS[idx % PIE_COLORS.length]} />
@@ -312,33 +331,33 @@ export function AdminOverview() {
           </ResponsiveContainer>
         </ChartCard>
 
-        <ChartCard title="5. Budget Consumption by Program (USD)">
+        <ChartCard title="5. Budget Consumption by Program (USD)" isEmpty={charts.budget_consumption.length === 0}>
           <ResponsiveContainer width="100%" height={240}>
             <BarChart data={charts.budget_consumption}>
               <CartesianGrid strokeDasharray="3 3" stroke="#33415533" />
-              <XAxis dataKey="program" tick={{ fontSize: 11 }} />
+              <XAxis dataKey="program" tick={{ fontSize: 10 }} interval={0} />
               <YAxis tick={{ fontSize: 11 }} />
               <Tooltip />
               <Legend />
-              <Bar dataKey="consumed_usd" name="Consumed" fill="#10B981" />
-              <Bar dataKey="available_usd" name="Available" fill="#94A3B8" />
+              <Bar dataKey="consumed_usd" name="Consumed" fill="#10B981" isAnimationActive={false} />
+              <Bar dataKey="available_usd" name="Available" fill="#94A3B8" isAnimationActive={false} />
             </BarChart>
           </ResponsiveContainer>
         </ChartCard>
 
-        <ChartCard title="6. Top Consumers (USD)">
+        <ChartCard title="6. Top Consumers (USD)" isEmpty={charts.top_consumers.length === 0}>
           <ResponsiveContainer width="100%" height={240}>
             <BarChart data={charts.top_consumers} layout="vertical">
               <CartesianGrid strokeDasharray="3 3" stroke="#33415533" />
               <XAxis type="number" tick={{ fontSize: 11 }} />
-              <YAxis dataKey="name" type="category" width={110} tick={{ fontSize: 11 }} />
+              <YAxis dataKey="name" type="category" width={120} tick={{ fontSize: 11 }} />
               <Tooltip />
-              <Bar dataKey="cost_usd" name="Spend (USD)" fill="#0EA5E9" />
+              <Bar dataKey="cost_usd" name="Spend (USD)" fill="#0EA5E9" isAnimationActive={false} />
             </BarChart>
           </ResponsiveContainer>
         </ChartCard>
 
-        <ChartCard title="7. Success vs Failure Distribution">
+        <ChartCard title="7. Success vs Failure Distribution" isEmpty={charts.status_distribution.length === 0}>
           <ResponsiveContainer width="100%" height={240}>
             <PieChart>
               <Pie
@@ -347,8 +366,9 @@ export function AdminOverview() {
                 nameKey="status"
                 cx="50%"
                 cy="50%"
-                outerRadius={80}
-                label
+                outerRadius={72}
+                isAnimationActive={false}
+                label={({ name, value }) => `${name}: ${value}`}
               >
                 {charts.status_distribution.map((_, idx) => (
                   <Cell key={idx} fill={PIE_COLORS[idx % PIE_COLORS.length]} />
@@ -360,14 +380,14 @@ export function AdminOverview() {
           </ResponsiveContainer>
         </ChartCard>
 
-        <ChartCard title="8. Participant Activity Status">
+        <ChartCard title="8. Participant Activity Status" isEmpty={charts.participant_activity.length === 0}>
           <ResponsiveContainer width="100%" height={240}>
             <BarChart data={charts.participant_activity}>
               <CartesianGrid strokeDasharray="3 3" stroke="#33415533" />
               <XAxis dataKey="status" tick={{ fontSize: 11 }} />
               <YAxis tick={{ fontSize: 11 }} />
               <Tooltip />
-              <Bar dataKey="count" name="Participants" fill="#8B5CF6" />
+              <Bar dataKey="count" name="Participants" fill="#8B5CF6" isAnimationActive={false} />
             </BarChart>
           </ResponsiveContainer>
         </ChartCard>
@@ -376,11 +396,18 @@ export function AdminOverview() {
   );
 }
 
-function ChartCard({ title, children }) {
+function ChartCard({ title, isEmpty, children }) {
   return (
     <div className="rounded-lg border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-slate-900">
       <h2 className="mb-3 text-sm font-semibold text-slate-800 dark:text-slate-100">{title}</h2>
-      {children}
+      {isEmpty ? (
+        <EmptyState
+          title="No data for this period"
+          description="Send a gateway request or adjust your filters to populate this chart."
+        />
+      ) : (
+        children
+      )}
     </div>
   );
 }

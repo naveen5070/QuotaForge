@@ -2,7 +2,14 @@ import React, { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, Search } from "lucide-react";
 import { apiFetch } from "../../services/api";
-import { EmptyState, ErrorState, LoadingState, Modal, StatusBadge } from "../../components/UiPrimitives";
+import {
+  EmptyState,
+  ErrorState,
+  InlineAlert,
+  LoadingState,
+  Modal,
+  StatusBadge,
+} from "../../components/UiPrimitives";
 
 export function AdminRequests() {
   const qc = useQueryClient();
@@ -11,8 +18,10 @@ export function AdminRequests() {
   const [acctFilter, setAcctFilter] = useState("");
   const [page, setPage] = useState(1);
   const [selectedId, setSelectedId] = useState(null);
-  const [resolveNote, setResolveNote] = useState("Admin reconciled entry");
-  const [resolveUsd, setResolveUsd] = useState("0.00");
+  const [resolvingEntry, setResolvingEntry] = useState(null);
+  const [resolveAction, setResolveAction] = useState("settle");
+  const [resolveNote, setResolveNote] = useState("");
+  const [resolveUsd, setResolveUsd] = useState("0.000000");
 
   const params = new URLSearchParams({ page: String(page), page_size: "25" });
   if (search) params.set("search", search);
@@ -36,19 +45,22 @@ export function AdminRequests() {
   });
 
   const resolveMut = useMutation({
-    mutationFn: ({ requestId, action }) =>
+    mutationFn: ({ requestId, action, settledUsd, note }) =>
       apiFetch(`/api/admin/accounting/unresolved/${requestId}/resolve`, {
         method: "POST",
         body: JSON.stringify({
           action,
-          settled_usd: Number(resolveUsd),
-          note: resolveNote,
+          settled_usd: action === "settle" ? Number(settledUsd) : 0,
+          note: note.trim(),
         }),
       }),
     onSuccess: () => {
+      setResolvingEntry(null);
+      setResolveNote("");
       qc.invalidateQueries({ queryKey: ["admin-requests"] });
       qc.invalidateQueries({ queryKey: ["admin-unresolved"] });
       qc.invalidateQueries({ queryKey: ["admin-request-detail", selectedId] });
+      qc.invalidateQueries({ queryKey: ["admin-overview"] });
     },
   });
 
@@ -57,6 +69,8 @@ export function AdminRequests() {
 
   const items = data?.items || [];
   const unresolvedItems = unresolved?.items || [];
+  const total = data?.total || 0;
+  const totalPages = Math.max(1, Math.ceil(total / 25));
 
   return (
     <div className="space-y-5">
@@ -68,10 +82,11 @@ export function AdminRequests() {
       </div>
 
       {unresolvedItems.length > 0 && (
-        <div className="rounded-lg border border-rose-200 bg-rose-50 p-4 dark:border-rose-900 dark:bg-rose-950/40">
+        <div className="space-y-2 rounded-lg border border-rose-200 bg-rose-50 p-4 dark:border-rose-900 dark:bg-rose-950/40">
           <h2 className="text-xs font-semibold uppercase tracking-wider text-rose-800 dark:text-rose-200">
             Unresolved Accounting Entries ({unresolvedItems.length})
           </h2>
+          <InlineAlert type="error" message={resolveMut.error?.message} />
           <div className="mt-2 space-y-2">
             {unresolvedItems.map((u) => (
               <div
@@ -79,22 +94,40 @@ export function AdminRequests() {
                 className="flex flex-wrap items-center justify-between gap-2 rounded bg-white p-2.5 text-xs shadow-sm dark:bg-slate-900"
               >
                 <div>
-                  <span className="font-mono font-medium">{u.request_id}</span> · Held:{" "}
-                  <strong>${Number(u.reserved_usd).toFixed(4)}</strong>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedId(u.request_id)}
+                    className="font-mono font-medium text-emerald-700 hover:underline dark:text-emerald-400"
+                  >
+                    {u.request_id}
+                  </button>{" "}
+                  · Held: <strong>${Number(u.reserved_usd).toFixed(4)}</strong>
                 </div>
                 <div className="flex items-center gap-2">
                   <button
-                    onClick={() => resolveMut.mutate({ requestId: u.request_id, action: "release" })}
+                    type="button"
+                    onClick={() => {
+                      setResolvingEntry(u);
+                      setResolveAction("release");
+                      setResolveUsd("0.000000");
+                      setResolveNote("");
+                    }}
                     className="rounded border border-slate-300 px-2.5 py-1 font-medium hover:bg-slate-50 dark:border-slate-700"
                   >
                     Release Hold
                   </button>
                   <button
-                    onClick={() => resolveMut.mutate({ requestId: u.request_id, action: "settle" })}
+                    type="button"
+                    onClick={() => {
+                      setResolvingEntry(u);
+                      setResolveAction("settle");
+                      setResolveUsd(u.reserved_usd || "0.000000");
+                      setResolveNote("");
+                    }}
                     className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2.5 py-1 font-medium text-white hover:bg-emerald-700"
                   >
                     <CheckCircle2 className="h-3.5 w-3.5" />
-                    Settle ($0.00)
+                    Reconcile &amp; Settle
                   </button>
                 </div>
               </div>
@@ -153,13 +186,17 @@ export function AdminRequests() {
           <table className="w-full text-left text-xs">
             <thead className="border-b border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400">
               <tr>
-                <th className="px-4 py-3 font-medium">Request ID</th>
-                <th className="px-4 py-3 font-medium">Participant</th>
-                <th className="px-4 py-3 font-medium">Model</th>
-                <th className="px-4 py-3 font-medium">Tokens (In/Out)</th>
-                <th className="px-4 py-3 font-medium">Cost</th>
-                <th className="px-4 py-3 font-medium">Status</th>
-                <th className="px-4 py-3 font-medium">Accounting</th>
+                <th className="px-3 py-3 font-medium">Timestamp</th>
+                <th className="px-3 py-3 font-medium">Request ID</th>
+                <th className="px-3 py-3 font-medium">Participant</th>
+                <th className="px-3 py-3 font-medium">Program</th>
+                <th className="px-3 py-3 font-medium">Key</th>
+                <th className="px-3 py-3 font-medium">Model</th>
+                <th className="px-3 py-3 font-medium">Tokens (In/Out)</th>
+                <th className="px-3 py-3 font-medium">Latency</th>
+                <th className="px-3 py-3 font-medium">Cost</th>
+                <th className="px-3 py-3 font-medium">Status</th>
+                <th className="px-3 py-3 font-medium">Accounting</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -169,20 +206,28 @@ export function AdminRequests() {
                   onClick={() => setSelectedId(r.request_id)}
                   className="cursor-pointer hover:bg-slate-50/80 dark:hover:bg-slate-800/40"
                 >
-                  <td className="px-4 py-3 font-mono text-[11px]">{r.request_id}</td>
-                  <td className="px-4 py-3">{r.participant_name}</td>
-                  <td className="px-4 py-3 font-mono">{r.model_id}</td>
-                  <td className="px-4 py-3">
+                  <td className="px-3 py-3 whitespace-nowrap text-slate-500">
+                    {r.created_at ? new Date(r.created_at).toLocaleString() : "-"}
+                  </td>
+                  <td className="px-3 py-3 font-mono text-[11px]">{r.request_id}</td>
+                  <td className="px-3 py-3">{r.participant_name}</td>
+                  <td className="px-3 py-3 text-slate-500">{r.program_name || "-"}</td>
+                  <td className="px-3 py-3 font-mono text-[11px] text-slate-500">{r.masked_key || "N/A"}</td>
+                  <td className="px-3 py-3 font-mono">{r.model_id}</td>
+                  <td className="px-3 py-3 whitespace-nowrap">
                     {r.input_tokens ?? "-"} / {r.output_tokens ?? "-"}
                   </td>
-                  <td className="px-4 py-3 font-mono">
+                  <td className="px-3 py-3 whitespace-nowrap font-mono text-slate-500">
+                    {r.latency_ms ? `${r.latency_ms}ms` : "-"}
+                  </td>
+                  <td className="px-3 py-3 font-mono">
                     {r.estimated_cost_usd ? `$${r.estimated_cost_usd}` : "-"}
                   </td>
-                  <td className="px-4 py-3">
+                  <td className="px-3 py-3">
                     <StatusBadge status={r.status} />
                   </td>
-                  <td className="px-4 py-3">
-                    <StatusBadge status={r.accounting_state} />
+                  <td className="px-3 py-3">
+                    <StatusBadge status={r.accounting_state === "none" ? "no_charge" : r.accounting_state} />
                   </td>
                 </tr>
               ))}
@@ -192,7 +237,9 @@ export function AdminRequests() {
       )}
 
       <div className="flex items-center justify-between text-xs text-slate-500">
-        <span>Total: {data?.total || 0} requests</span>
+        <span>
+          Total: {total} requests · Page {page} of {totalPages}
+        </span>
         <div className="flex gap-2">
           <button
             disabled={page <= 1}
@@ -202,7 +249,7 @@ export function AdminRequests() {
             Previous
           </button>
           <button
-            disabled={page * 25 >= (data?.total || 0)}
+            disabled={page >= totalPages}
             onClick={() => setPage((p) => p + 1)}
             className="rounded border border-slate-300 px-2.5 py-1 disabled:opacity-40 dark:border-slate-700"
           >
@@ -210,6 +257,87 @@ export function AdminRequests() {
           </button>
         </div>
       </div>
+
+      <Modal
+        open={Boolean(resolvingEntry)}
+        onClose={() => setResolvingEntry(null)}
+        title={
+          resolveAction === "settle"
+            ? `Reconcile & Settle — ${resolvingEntry?.request_id || ""}`
+            : `Release Budget Hold — ${resolvingEntry?.request_id || ""}`
+        }
+        maxWidth="max-w-md"
+      >
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!resolvingEntry) return;
+            resolveMut.mutate({
+              requestId: resolvingEntry.request_id,
+              action: resolveAction,
+              settledUsd: resolveUsd,
+              note: resolveNote,
+            });
+          }}
+          className="space-y-4 text-xs"
+        >
+          <InlineAlert type="error" message={resolveMut.error?.message} />
+          <p className="text-slate-600 dark:text-slate-300">
+            Reserved hold: <strong>${Number(resolvingEntry?.reserved_usd || 0).toFixed(6)}</strong>
+          </p>
+          {resolveAction === "settle" && (
+            <div>
+              <label htmlFor="qf-resolve-usd" className="font-medium">
+                Actual Verified Cost (USD)
+              </label>
+              <input
+                id="qf-resolve-usd"
+                type="number"
+                step="0.000001"
+                min="0"
+                required
+                value={resolveUsd}
+                onChange={(e) => setResolveUsd(e.target.value)}
+                className="mt-1 w-full rounded border border-slate-300 px-3 py-2 font-mono dark:border-slate-700 dark:bg-slate-950"
+              />
+            </div>
+          )}
+          <div>
+            <label htmlFor="qf-resolve-note" className="font-medium">
+              Reconciliation Audit Note
+            </label>
+            <input
+              id="qf-resolve-note"
+              required
+              minLength={2}
+              placeholder="Explain why this entry is being settled or released"
+              value={resolveNote}
+              onChange={(e) => setResolveNote(e.target.value)}
+              className="mt-1 w-full rounded border border-slate-300 px-3 py-2 dark:border-slate-700 dark:bg-slate-950"
+            />
+          </div>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setResolvingEntry(null)}
+              className="rounded border border-slate-300 px-3 py-1.5 dark:border-slate-700"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={resolveMut.isPending}
+              className="rounded bg-emerald-600 px-4 py-1.5 font-semibold text-white hover:bg-emerald-700 disabled:opacity-60"
+            >
+              {resolveMut.isPending
+                ? "Submitting..."
+                : resolveAction === "settle"
+                ? "Confirm Settlement"
+                : "Confirm Release"}
+            </button>
+          </div>
+        </form>
+      </Modal>
 
       <Modal
         open={Boolean(selectedId)}

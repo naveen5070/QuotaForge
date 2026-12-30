@@ -6,27 +6,47 @@ import { useAuth } from "../hooks/useAuth";
 export function AccountSettingsPage() {
   const { user, refreshMe } = useAuth();
   const [name, setName] = useState(user?.name || "");
-  const [budgetAlerts, setBudgetAlerts] = useState(true);
+  const [budgetAlerts, setBudgetAlerts] = useState(
+    user?.notification_prefs?.budget_warnings ?? user?.notification_prefs?.budget_alerts ?? true
+  );
   const [sessions, setSessions] = useState([]);
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
+  const [resending, setResending] = useState(false);
 
   const loadSessions = async () => {
     try {
       const data = await apiFetch("/api/auth/sessions");
-      setSessions(data.sessions || []);
-    } catch {
-      // ignore
+      setSessions(data.items || data.sessions || []);
+    } catch (err) {
+      setError(err.message || "Failed to load active sessions.");
     }
   };
 
   useEffect(() => {
     setName(user?.name || "");
+    setBudgetAlerts(
+      user?.notification_prefs?.budget_warnings ?? user?.notification_prefs?.budget_alerts ?? true
+    );
     loadSessions();
   }, [user]);
+
+  const handleResendVerification = async () => {
+    setError("");
+    setMessage("");
+    setResending(true);
+    try {
+      await apiFetch("/api/auth/resend-verification", { method: "POST" });
+      setMessage("Verification email sent. Check your inbox (or local dev inbox if enabled).");
+    } catch (err) {
+      setError(err.message || "Could not resend verification email.");
+    } finally {
+      setResending(false);
+    }
+  };
 
   const handleProfileSave = async (e) => {
     e.preventDefault();
@@ -37,7 +57,7 @@ export function AccountSettingsPage() {
         method: "PATCH",
         body: JSON.stringify({
           name,
-          notification_prefs: { budget_alerts: budgetAlerts },
+          notification_prefs: { budget_warnings: budgetAlerts, budget_alerts: budgetAlerts },
         }),
       });
       await refreshMe();
@@ -126,8 +146,20 @@ export function AccountSettingsPage() {
             />
           </div>
           <div className="text-xs text-slate-500 space-y-1">
-            <div>
-              Email: <strong>{user?.email}</strong> ({user?.email_verified ? "Verified" : "Unverified"})
+            <div className="flex flex-wrap items-center gap-2">
+              <span>
+                Email: <strong>{user?.email}</strong> ({user?.email_verified ? "Verified" : "Unverified"})
+              </span>
+              {!user?.email_verified && (
+                <button
+                  type="button"
+                  onClick={handleResendVerification}
+                  disabled={resending}
+                  className="font-medium text-emerald-600 hover:underline disabled:opacity-50"
+                >
+                  {resending ? "Sending..." : "Resend verification email"}
+                </button>
+              )}
             </div>
             <div>
               Organization: <strong>{user?.organization?.name || "Default"}</strong> (

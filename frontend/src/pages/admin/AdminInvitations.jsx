@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
-import { MailPlus, RefreshCw, XCircle } from "lucide-react";
+import { Check, Copy, MailPlus, RefreshCw, XCircle } from "lucide-react";
 import { apiFetch } from "../../services/api";
+import { ConfirmDialog, EmptyState, InlineAlert } from "../../components/UiPrimitives";
 
 export function AdminInvitations() {
   const [invitations, setInvitations] = useState([]);
@@ -12,6 +13,9 @@ export function AdminInvitations() {
   const [expiresDays, setExpiresDays] = useState("7");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [latestUrl, setLatestUrl] = useState("");
+  const [copied, setCopied] = useState(false);
+  const [confirmRevokeId, setConfirmRevokeId] = useState(null);
 
   const loadData = async () => {
     setLoading(true);
@@ -42,6 +46,7 @@ export function AdminInvitations() {
     e.preventDefault();
     setError("");
     setNotice("");
+    setLatestUrl("");
     try {
       const res = await apiFetch("/api/admin/invitations", {
         method: "POST",
@@ -53,7 +58,8 @@ export function AdminInvitations() {
         }),
       });
       setEmail("");
-      setNotice(`Invitation sent to ${res.email}.`);
+      setNotice(`Invitation created for ${res.email}.`);
+      if (res.accept_url) setLatestUrl(res.accept_url);
       await loadData();
     } catch (err) {
       setError(err.message || "Unable to create invitation.");
@@ -77,11 +83,20 @@ export function AdminInvitations() {
     setNotice("");
     try {
       await apiFetch(`/api/admin/invitations/${id}/revoke`, { method: "POST" });
+      setConfirmRevokeId(null);
       setNotice("Invitation revoked.");
       await loadData();
     } catch (err) {
+      setConfirmRevokeId(null);
       setError(err.message || "Unable to revoke invitation.");
     }
+  };
+
+  const copyLatestUrl = async () => {
+    if (!latestUrl) return;
+    await navigator.clipboard?.writeText(latestUrl);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1800);
   };
 
   return (
@@ -95,146 +110,192 @@ export function AdminInvitations() {
         </p>
       </div>
 
-      {error && (
-        <div className="rounded-md border border-rose-200 bg-rose-50 px-4 py-2 text-xs text-rose-700">
-          {error}
-        </div>
-      )}
-      {notice && (
-        <div className="rounded-md border border-emerald-200 bg-emerald-50 px-4 py-2 text-xs text-emerald-800">
-          {notice}
+      <InlineAlert type="error" message={error} onDismiss={() => setError("")} />
+      <InlineAlert type="success" message={notice} onDismiss={() => setNotice("")} />
+
+      {latestUrl && (
+        <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-900 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-200">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-semibold">One-time invitation link (local/demo mode):</span>
+            <button
+              type="button"
+              onClick={copyLatestUrl}
+              className="inline-flex items-center gap-1 rounded border border-emerald-300 bg-white px-2 py-0.5 font-medium text-emerald-800 dark:bg-slate-900 dark:text-emerald-300"
+            >
+              {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+              {copied ? "Copied" : "Copy link"}
+            </button>
+          </div>
+          <code className="mt-1.5 block break-all">{latestUrl}</code>
         </div>
       )}
 
       <form
         onSubmit={handleCreate}
-        className="grid gap-3 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900 sm:grid-cols-5"
+        className="grid gap-3 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900 sm:grid-cols-2 lg:grid-cols-5"
       >
-        <input
-          type="email"
-          required
-          value={email}
-          onChange={(e) => setEmail(e.target.value)}
-          placeholder="participant@example.com"
-          className="rounded-md border border-slate-300 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950 sm:col-span-2"
-        />
-        <select
-          value={programId}
-          onChange={(e) => setProgramId(e.target.value)}
-          required
-          className="rounded-md border border-slate-300 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
-        >
-          {programs.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.name}
-            </option>
-          ))}
-        </select>
-        <div className="flex gap-2">
+        <div className="lg:col-span-2">
+          <label htmlFor="qf-inv-email" className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+            Participant email
+          </label>
           <input
-            type="number"
-            step="0.01"
-            min="0.01"
-            value={budgetUsd}
-            onChange={(e) => setBudgetUsd(e.target.value)}
-            placeholder="Budget USD"
+            id="qf-inv-email"
+            type="email"
+            required
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            placeholder="participant@example.com"
             className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
           />
-          <input
-            type="number"
-            min="1"
-            max="90"
-            value={expiresDays}
-            onChange={(e) => setExpiresDays(e.target.value)}
-            title="Expires in days"
-            className="w-20 rounded-md border border-slate-300 bg-white px-2 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
-          />
         </div>
-        <button
-          type="submit"
-          disabled={programs.length === 0}
-          className="inline-flex items-center justify-center gap-1.5 rounded-md bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
-        >
-          <MailPlus className="h-3.5 w-3.5" />
-          Invite
-        </button>
+        <div>
+          <label htmlFor="qf-inv-program" className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+            Program
+          </label>
+          <select
+            id="qf-inv-program"
+            value={programId}
+            onChange={(e) => setProgramId(e.target.value)}
+            required
+            className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+          >
+            {programs.length === 0 && <option value="">No programs yet</option>}
+            {programs.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="grid grid-cols-2 gap-2">
+          <div>
+            <label htmlFor="qf-inv-budget" className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+              Credits (USD)
+            </label>
+            <input
+              id="qf-inv-budget"
+              type="number"
+              step="0.01"
+              min="0.01"
+              required
+              value={budgetUsd}
+              onChange={(e) => setBudgetUsd(e.target.value)}
+              className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+            />
+          </div>
+          <div>
+            <label htmlFor="qf-inv-days" className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+              Expiry (days)
+            </label>
+            <input
+              id="qf-inv-days"
+              type="number"
+              min="1"
+              max="90"
+              required
+              value={expiresDays}
+              onChange={(e) => setExpiresDays(e.target.value)}
+              className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+            />
+          </div>
+        </div>
+        <div className="flex items-end">
+          <button
+            type="submit"
+            disabled={programs.length === 0}
+            className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+          >
+            <MailPlus className="h-3.5 w-3.5" />
+            Invite
+          </button>
+        </div>
       </form>
 
-      <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-        <table className="w-full text-left text-xs">
-          <thead className="border-b border-slate-200 bg-slate-50 text-slate-500 dark:border-slate-800 dark:bg-slate-950">
-            <tr>
-              <th className="px-4 py-3">Email</th>
-              <th className="px-4 py-3">Program</th>
-              <th className="px-4 py-3">Allocated</th>
-              <th className="px-4 py-3">Status</th>
-              <th className="px-4 py-3">Expires</th>
-              <th className="px-4 py-3 text-right">Actions</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-            {loading ? (
+      {!loading && invitations.length === 0 ? (
+        <EmptyState
+          title="No invitations issued yet"
+          description="Send a single-use invitation above to let participants join a program and generate scoped API keys."
+        />
+      ) : (
+        <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+          <table className="w-full min-w-[600px] text-left text-xs">
+            <thead className="border-b border-slate-200 bg-slate-50 text-slate-500 dark:border-slate-800 dark:bg-slate-950">
               <tr>
-                <td colSpan={6} className="px-4 py-6 text-center text-slate-500">
-                  Loading invitations...
-                </td>
+                <th className="px-4 py-3">Email</th>
+                <th className="px-4 py-3">Program</th>
+                <th className="px-4 py-3">Allocated</th>
+                <th className="px-4 py-3">Status</th>
+                <th className="px-4 py-3">Expires</th>
+                <th className="px-4 py-3 text-right">Actions</th>
               </tr>
-            ) : invitations.length === 0 ? (
-              <tr>
-                <td colSpan={6} className="px-4 py-6 text-center text-slate-500">
-                  No invitations issued yet.
-                </td>
-              </tr>
-            ) : (
-              invitations.map((inv) => (
-                <tr key={inv.id}>
-                  <td className="px-4 py-3 font-medium">{inv.email}</td>
-                  <td className="px-4 py-3">{inv.program_name}</td>
-                  <td className="px-4 py-3">${inv.allocated_usd}</td>
-                  <td className="px-4 py-3">
-                    <span
-                      className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
-                        inv.status === "accepted"
-                          ? "bg-emerald-100 text-emerald-800"
-                          : inv.status === "pending"
-                          ? "bg-amber-100 text-amber-800"
-                          : "bg-slate-100 text-slate-600"
-                      }`}
-                    >
-                      {inv.status}
-                    </span>
-                  </td>
-                  <td className="px-4 py-3 text-slate-500">
-                    {new Date(inv.expires_at).toLocaleDateString()}
-                  </td>
-                  <td className="px-4 py-3 text-right">
-                    {inv.status === "pending" && (
-                      <div className="inline-flex gap-2">
-                        <button
-                          type="button"
-                          onClick={() => handleResend(inv.id)}
-                          className="inline-flex items-center gap-1 rounded border border-slate-300 px-2 py-1 text-[11px] hover:bg-slate-50 dark:border-slate-700"
-                        >
-                          <RefreshCw className="h-3 w-3" />
-                          Resend
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleRevoke(inv.id)}
-                          className="inline-flex items-center gap-1 rounded border border-rose-300 px-2 py-1 text-[11px] text-rose-600 hover:bg-rose-50 dark:border-rose-800"
-                        >
-                          <XCircle className="h-3 w-3" />
-                          Revoke
-                        </button>
-                      </div>
-                    )}
+            </thead>
+            <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+              {loading ? (
+                <tr>
+                  <td colSpan={6} className="px-4 py-6 text-center text-slate-500">
+                    Loading invitations...
                   </td>
                 </tr>
-              ))
-            )}
-          </tbody>
-        </table>
-      </div>
+              ) : (
+                invitations.map((inv) => (
+                  <tr key={inv.id}>
+                    <td className="px-4 py-3 font-medium">{inv.email}</td>
+                    <td className="px-4 py-3">{inv.program_name}</td>
+                    <td className="px-4 py-3 font-mono">${inv.allocated_usd}</td>
+                    <td className="px-4 py-3">
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                          inv.status === "accepted"
+                            ? "bg-emerald-100 text-emerald-800"
+                            : inv.status === "pending"
+                            ? "bg-amber-100 text-amber-800"
+                            : "bg-slate-100 text-slate-600"
+                        }`}
+                      >
+                        {inv.status}
+                      </span>
+                    </td>
+                    <td className="px-4 py-3 whitespace-nowrap text-slate-500">
+                      {new Date(inv.expires_at).toLocaleDateString()}
+                    </td>
+                    <td className="px-4 py-3 text-right">
+                      {inv.status === "pending" && (
+                        <div className="inline-flex gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleResend(inv.id)}
+                            className="inline-flex items-center gap-1 rounded border border-slate-300 px-2 py-1 text-[11px] hover:bg-slate-50 dark:border-slate-700"
+                          >
+                            <RefreshCw className="h-3 w-3" />
+                            Resend
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmRevokeId(inv.id)}
+                            className="inline-flex items-center gap-1 rounded border border-rose-300 px-2 py-1 text-[11px] text-rose-600 hover:bg-rose-50 dark:border-rose-800"
+                          >
+                            <XCircle className="h-3 w-3" />
+                            Revoke
+                          </button>
+                        </div>
+                      )}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      <ConfirmDialog
+        open={confirmRevokeId !== null}
+        onClose={() => setConfirmRevokeId(null)}
+        onConfirm={() => handleRevoke(confirmRevokeId)}
+        title="Revoke Invitation?"
+        message="This invalidates the invitation link immediately. The participant will need a new invitation to join."
+        confirmLabel="Revoke Invitation"
+      />
     </div>
   );
 }

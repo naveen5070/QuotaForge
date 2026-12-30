@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { Eye, EyeOff } from "lucide-react";
+import { ArrowLeft, Eye, EyeOff } from "lucide-react";
 import { Logo } from "../components/Logo";
 import { useAuth } from "../hooks/useAuth";
 
@@ -43,13 +43,22 @@ export function LoginPage() {
   return (
     <div className="flex min-h-screen items-center justify-center bg-slate-50 px-4 dark:bg-slate-950">
       <div className="w-full max-w-md rounded-lg border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900">
-        <Link to="/" className="flex items-center gap-2.5">
-          <Logo className="h-7 w-7" />
-          <span className="text-base font-semibold">QuotaForge</span>
-        </Link>
+        <div className="flex items-center justify-between">
+          <Link to="/" className="flex items-center gap-2.5" aria-label="QuotaForge home">
+            <Logo className="h-7 w-7" />
+            <span className="text-base font-semibold">QuotaForge</span>
+          </Link>
+          <Link
+            to="/"
+            className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-emerald-600 dark:text-slate-400"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+            Back to Home
+          </Link>
+        </div>
         <h1 className="mt-5 text-xl font-semibold">Sign in to your account</h1>
         <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-          Session cookies are HttpOnly and protected against CSRF.
+          Manage your programs, participant budgets, and scoped API keys.
         </p>
 
         {error && (

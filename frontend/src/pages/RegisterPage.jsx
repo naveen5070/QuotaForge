@@ -8,7 +8,7 @@ function getPasswordChecks(pw) {
   return [
     { label: "At least 10 characters", ok: pw.length >= 10 },
     { label: "Uppercase & lowercase letters", ok: /[A-Z]/.test(pw) && /[a-z]/.test(pw) },
-    { label: "At least one number or symbol", ok: /[0-9!@#$%^&*()_+\-=[\]{};':",.<>/?]/.test(pw) },
+    { label: "At least one digit (0-9)", ok: /[0-9]/.test(pw) },
   ];
 }
 

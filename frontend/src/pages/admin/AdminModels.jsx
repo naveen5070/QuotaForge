@@ -1,15 +1,25 @@
 import React, { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiFetch } from "../../services/api";
-import { ErrorState, LoadingState, Modal, StatusBadge } from "../../components/UiPrimitives";
+import {
+  ConfirmDialog,
+  ErrorState,
+  InlineAlert,
+  LoadingState,
+  Modal,
+  StatusBadge,
+} from "../../components/UiPrimitives";
 
 export function AdminModels() {
   const qc = useQueryClient();
   const [editing, setEditing] = useState(null);
+  const [confirmToggle, setConfirmToggle] = useState(null);
+  const [actionErr, setActionErr] = useState("");
+  const [actionMsg, setActionMsg] = useState("");
   const [pricingForm, setPricingForm] = useState({
     input_cost_per_million_usd: "0.50",
     output_cost_per_million_usd: "1.50",
-    pricing_source: "Manual verified pricing update",
+    pricing_source: "Organization override pricing",
     is_verified: true,
   });
 
@@ -18,24 +28,52 @@ export function AdminModels() {
     queryFn: () => apiFetch("/api/admin/models"),
   });
 
+  const canManageGlobal = Boolean(data?.can_manage_global);
+
   const toggleMut = useMutation({
     mutationFn: ({ model_id, is_enabled }) =>
-      apiFetch(`/api/admin/models/${model_id}`, {
+      apiFetch(`/api/admin/org-models/${model_id}`, {
         method: "PATCH",
         body: JSON.stringify({ is_enabled }),
       }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["admin-models"] }),
+    onSuccess: (res) => {
+      setConfirmToggle(null);
+      setActionErr("");
+      setActionMsg(
+        `Model '${res.model_id}' is now ${res.is_enabled ? "enabled" : "disabled"} for your organization.`
+      );
+      qc.invalidateQueries({ queryKey: ["admin-models"] });
+    },
+    onError: (err) => {
+      setConfirmToggle(null);
+      setActionMsg("");
+      setActionErr(err.message || "Failed to update model setting.");
+    },
   });
 
   const priceMut = useMutation({
     mutationFn: ({ model_id, payload }) =>
-      apiFetch(`/api/admin/models/${model_id}/pricing`, {
-        method: "POST",
-        body: JSON.stringify(payload),
-      }),
+      canManageGlobal
+        ? apiFetch(`/api/admin/models/${model_id}/pricing`, {
+            method: "POST",
+            body: JSON.stringify(payload),
+          })
+        : apiFetch(`/api/admin/org-models/${model_id}`, {
+            method: "PATCH",
+            body: JSON.stringify(payload),
+          }),
     onSuccess: () => {
+      setActionErr("");
+      setActionMsg(
+        canManageGlobal
+          ? "Global pricing version created."
+          : "Organization-scoped pricing override saved (other organizations are unaffected)."
+      );
       qc.invalidateQueries({ queryKey: ["admin-models"] });
       setEditing(null);
+    },
+    onError: (err) => {
+      setActionErr(err.message || "Failed to update pricing.");
     },
   });
 
@@ -45,11 +83,16 @@ export function AdminModels() {
   return (
     <div className="space-y-5">
       <div>
-        <h1 className="text-xl font-semibold">Models &amp; Versioned Pricing</h1>
+        <h1 className="text-xl font-semibold">Models &amp; Pricing</h1>
         <p className="text-xs text-slate-500 dark:text-slate-400">
-          Updating pricing creates an immutable new version so historical request costs remain accurate.
+          {canManageGlobal
+            ? "Platform administrator view: pricing updates create immutable global versions."
+            : "Organization overrides apply strictly to your workspace without modifying global catalog pricing or other organizations."}
         </p>
       </div>
+
+      <InlineAlert type="error" message={actionErr} onDismiss={() => setActionErr("")} />
+      <InlineAlert type="success" message={actionMsg} onDismiss={() => setActionMsg("")} />
 
       <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white shadow-sm dark:border-slate-800 dark:bg-slate-900">
         <table className="w-full text-left text-xs">
@@ -60,7 +103,7 @@ export function AdminModels() {
               <th className="px-4 py-3 font-medium">Input / 1M</th>
               <th className="px-4 py-3 font-medium">Output / 1M</th>
               <th className="px-4 py-3 font-medium">Pricing Status</th>
-              <th className="px-4 py-3 font-medium">State</th>
+              <th className="px-4 py-3 font-medium">Org State</th>
               <th className="px-4 py-3 font-medium text-right">Actions</th>
             </tr>
           </thead>
@@ -79,18 +122,28 @@ export function AdminModels() {
                   ${m.active_pricing?.output_cost_per_million_usd ?? "0.000000"}
                 </td>
                 <td className="px-4 py-3">
-                  <StatusBadge
-                    status={m.active_pricing?.is_verified ? "active" : "paused"}
-                  />{" "}
-                  <span className="ml-1 text-[11px] text-slate-500">
-                    v{m.active_pricing?.version || 1}
+                  {m.active_pricing?.is_verified ? (
+                    <span className="inline-flex items-center rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-xs font-medium text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300">
+                      Verified
+                    </span>
+                  ) : (
+                    <span
+                      title="Live spend is blocked until verified pricing is configured."
+                      className="inline-flex items-center rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-800 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+                    >
+                      Unverified Pricing
+                    </span>
+                  )}
+                  <span className="ml-1.5 text-[11px] text-slate-500">
+                    {m.has_org_pricing_override ? "org override" : `v${m.active_pricing?.version || 1}`}
                   </span>
                 </td>
                 <td className="px-4 py-3">
-                  <StatusBadge status={m.is_enabled ? "active" : "paused"} />
+                  <StatusBadge status={m.is_enabled ? "active" : "disabled"} />
                 </td>
-                <td className="px-4 py-3 text-right space-x-1.5">
+                <td className="space-x-1.5 whitespace-nowrap px-4 py-3 text-right">
                   <button
+                    type="button"
                     onClick={() => {
                       setEditing(m);
                       setPricingForm({
@@ -104,12 +157,17 @@ export function AdminModels() {
                     }}
                     className="rounded border border-slate-300 px-2.5 py-1 hover:bg-slate-50 dark:border-slate-700"
                   >
-                    New Price Version
+                    {canManageGlobal ? "New Price Version" : "Override Pricing"}
                   </button>
                   <button
-                    onClick={() =>
-                      toggleMut.mutate({ model_id: m.model_id, is_enabled: !m.is_enabled })
-                    }
+                    type="button"
+                    onClick={() => {
+                      if (m.is_enabled) {
+                        setConfirmToggle(m);
+                      } else {
+                        toggleMut.mutate({ model_id: m.model_id, is_enabled: true });
+                      }
+                    }}
                     className="rounded border border-slate-300 px-2.5 py-1 hover:bg-slate-50 dark:border-slate-700"
                   >
                     {m.is_enabled ? "Disable" : "Enable"}
@@ -124,7 +182,7 @@ export function AdminModels() {
       <Modal
         open={Boolean(editing)}
         onClose={() => setEditing(null)}
-        title={`Create Pricing Version — ${editing?.model_id || ""}`}
+        title={`${canManageGlobal ? "Create Pricing Version" : "Organization Pricing Override"} — ${editing?.model_id || ""}`}
       >
         <form
           onSubmit={(e) => {
@@ -141,12 +199,15 @@ export function AdminModels() {
           }}
           className="space-y-3 text-xs"
         >
+          <InlineAlert type="error" message={priceMut.error?.message} />
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="font-medium">Input Cost / 1M Tokens (USD)</label>
+              <label htmlFor="qf-price-in" className="font-medium">Input Cost / 1M Tokens (USD)</label>
               <input
+                id="qf-price-in"
                 type="number"
                 step="0.000001"
+                min="0"
                 required
                 value={pricingForm.input_cost_per_million_usd}
                 onChange={(e) =>
@@ -156,10 +217,12 @@ export function AdminModels() {
               />
             </div>
             <div>
-              <label className="font-medium">Output Cost / 1M Tokens (USD)</label>
+              <label htmlFor="qf-price-out" className="font-medium">Output Cost / 1M Tokens (USD)</label>
               <input
+                id="qf-price-out"
                 type="number"
                 step="0.000001"
+                min="0"
                 required
                 value={pricingForm.output_cost_per_million_usd}
                 onChange={(e) =>
@@ -170,8 +233,9 @@ export function AdminModels() {
             </div>
           </div>
           <div>
-            <label className="font-medium">Pricing Source Reference</label>
+            <label htmlFor="qf-price-src" className="font-medium">Pricing Source Reference</label>
             <input
+              id="qf-price-src"
               required
               value={pricingForm.pricing_source}
               onChange={(e) => setPricingForm({ ...pricingForm, pricing_source: e.target.value })}
@@ -190,20 +254,30 @@ export function AdminModels() {
             <button
               type="button"
               onClick={() => setEditing(null)}
-              className="rounded border border-slate-300 px-3 py-1.5"
+              className="rounded border border-slate-300 px-3 py-1.5 dark:border-slate-700"
             >
               Cancel
             </button>
             <button
               type="submit"
               disabled={priceMut.isPending}
-              className="rounded bg-emerald-600 px-4 py-1.5 font-semibold text-white"
+              className="rounded bg-emerald-600 px-4 py-1.5 font-semibold text-white hover:bg-emerald-700 disabled:opacity-60"
             >
-              Save Version
+              {priceMut.isPending ? "Saving..." : "Save Pricing"}
             </button>
           </div>
         </form>
       </Modal>
+
+      <ConfirmDialog
+        open={Boolean(confirmToggle)}
+        onClose={() => setConfirmToggle(null)}
+        onConfirm={() => toggleMut.mutate({ model_id: confirmToggle.model_id, is_enabled: false })}
+        title={`Disable '${confirmToggle?.model_id}' for your organization?`}
+        message="Participants in your organization will no longer be able to call this model until you re-enable it. Other organizations are not affected."
+        confirmLabel="Disable for organization"
+        busy={toggleMut.isPending}
+      />
     </div>
   );
 }

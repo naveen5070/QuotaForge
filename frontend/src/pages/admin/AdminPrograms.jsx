@@ -2,7 +2,14 @@ import React, { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Download, Pause, Play, Plus, SlidersHorizontal } from "lucide-react";
 import { apiFetch } from "../../services/api";
-import { ErrorState, LoadingState, Modal, StatusBadge } from "../../components/UiPrimitives";
+import {
+  EmptyState,
+  ErrorState,
+  InlineAlert,
+  LoadingState,
+  Modal,
+  StatusBadge,
+} from "../../components/UiPrimitives";
 
 export function AdminPrograms() {
   const qc = useQueryClient();
@@ -109,6 +116,24 @@ export function AdminPrograms() {
         </button>
       </div>
 
+      <InlineAlert type="error" message={toggleStatusMut.error?.message || bulkMut.error?.message} />
+
+      {programs.length === 0 ? (
+        <EmptyState
+          title="No programs created yet"
+          description="Create your first hackathon, bootcamp, or team program to set budgets, model allowlists, and rate limits."
+          action={
+            <button
+              type="button"
+              onClick={() => setCreateOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
+            >
+              <Plus className="h-4 w-4" />
+              Create First Program
+            </button>
+          }
+        />
+      ) : (
       <div className="grid gap-4 lg:grid-cols-2">
         {programs.map((p) => (
           <div
@@ -188,18 +213,35 @@ export function AdminPrograms() {
                   <SlidersHorizontal className="h-3.5 w-3.5" />
                   Bulk Credits
                 </button>
-                <a
-                  href={`/api/admin/programs/${p.id}/report.csv`}
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      const csvText = await apiFetch(`/api/admin/programs/${p.id}/report.csv`);
+                      const blob = new Blob([csvText], { type: "text/csv;charset=utf-8;" });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement("a");
+                      a.href = url;
+                      a.download = `${p.slug || "program"}-report.csv`;
+                      document.body.appendChild(a);
+                      a.click();
+                      a.remove();
+                      URL.revokeObjectURL(url);
+                    } catch {
+                      // Error handled by API layer
+                    }
+                  }}
                   className="inline-flex items-center gap-1 rounded border border-slate-300 px-2.5 py-1 font-medium hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
                 >
                   <Download className="h-3.5 w-3.5" />
                   Report CSV
-                </a>
+                </button>
               </div>
             </div>
           </div>
         ))}
       </div>
+      )}
 
       <Modal open={createOpen} onClose={() => setCreateOpen(false)} title="Create New Program">
         <form onSubmit={handleCreate} className="space-y-3 text-xs">
